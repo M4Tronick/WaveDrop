@@ -286,7 +286,8 @@ function renderHistory(items) {
         dtf.format(new Date(it.time)),
         it.size ? formatBytes(it.size) : null,
         it.via === 'airdrop' ? 'AirDrop' : null,
-        STATUS_LABEL[it.status] || it.status,
+        it.status === 'failed' && FAILURE_LABEL[it.reason] ? `non riuscito: ${FAILURE_LABEL[it.reason].toLowerCase()}` : STATUS_LABEL[it.status] || it.status,
+        ...(it.status === 'done' ? finishNotes(it) : []),
       ]
         .filter(Boolean)
         .join(' · ');

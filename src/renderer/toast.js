@@ -129,7 +129,7 @@ function contentFor(v, card) {
         const actions = [['Mostra nella cartella', () => wave.showInFolder(v.reveal)]];
         if (v.items === 1 && !v.isFolder) actions.push(['Apri', () => wave.openPath(v.paths[0]), 'primary']);
         if (airdrop) return { headline: ['Hai ricevuto ', what, ' da ', who], meta: `${size} · AirDrop`, actions, dismiss: true };
-        return { headline: [v.auto ? 'Ricevuto automaticamente ' : 'Hai ricevuto ', what, ' da ', who], meta: size, actions, dismiss: true };
+        return { headline: [v.auto ? 'Ricevuto automaticamente ' : 'Hai ricevuto ', what, ' da ', who], meta: [size, ...finishNotes(v)].join(' · '), actions, dismiss: true };
       }
       case 'declined':
         return { headline: ['Hai rifiutato ', what, ' da ', who], meta: size, dismiss: true };
@@ -162,7 +162,7 @@ function contentFor(v, card) {
     case 'done':
       return v.pairOnly
         ? { headline: ['Abbinato con ', who, '.'], meta: 'Ora vi riconoscete in modo sicuro.', dismiss: true }
-        : { headline: ['Inviato a ', who, '.'], meta: what, dismiss: true };
+        : { headline: ['Inviato a ', who, '.'], meta: [what, ...finishNotes(v)].join(' · '), dismiss: true };
     case 'declined':
       return {
         headline:
@@ -177,7 +177,7 @@ function contentFor(v, card) {
     case 'cancelled':
       return { headline: v.reason === 'remote' ? [who, ' ha annullato la ricezione.'] : ['Invio annullato.'], meta: what, dismiss: true };
     default:
-      return { headline: ['Invio a ', who, ' non riuscito.'], meta: AIRDROP_HINT[v.reason] || FAILURE_LABEL[v.reason] || what, dismiss: true };
+      return { headline: ['Invio a ', who, ' non riuscito.'], meta: failureHint(v.reason, v.detail) || FAILURE_LABEL[v.reason] || what, dismiss: true };
   }
 }
 

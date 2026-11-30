@@ -132,7 +132,42 @@ const FAILURE_LABEL = {
   AIRDROP_NOT_FOUND: 'Non più visibile',
   AIRDROP_OFF: 'AirDrop spento',
   AIRDROP_FAILED: 'Non riuscito',
+  TOO_MANY_FILES: 'Troppi file',
+  NO_SPACE: 'Spazio esaurito',
+  REMOTE_WRITE: 'Errore di salvataggio',
+  UNREADABLE: 'File non leggibile',
+  CHANGED: 'File modificato',
+  VERIFY_MISMATCH: 'Dati non coincidenti',
+  NOTHING: 'Niente da inviare',
+  ECONNRESET: 'Connessione persa',
+  EPIPE: 'Connessione persa',
+  ECONNREFUSED: 'Non raggiungibile',
+  EHOSTUNREACH: 'Non raggiungibile',
+  ENETUNREACH: 'Non raggiungibile',
+  ETIMEDOUT: 'Nessuna risposta',
 };
+
+// What went wrong, in a sentence, for the toast; «name» is the file involved.
+const FAILURE_HINT = {
+  TOO_MANY_FILES: () => "Troppi file in un solo invio per il dispositivo che riceve (le versioni più vecchie di WaveDrop ne accettano 10.000): aggiornalo, dividi l'invio o comprimi le cartelle in un .zip.",
+  NO_SPACE: () => "Sul dispositivo che riceve non c'è abbastanza spazio libero.",
+  REMOTE_WRITE: (d) => (d ? `Il dispositivo che riceve non è riuscito a salvare «${d}».` : 'Il dispositivo che riceve non è riuscito a salvare i file.'),
+  UNREADABLE: (d) => (d ? `Non riesco a leggere «${d}»: è aperto in un altro programma o mancano i permessi.` : 'Nessuno dei file scelti si può leggere.'),
+  CHANGED: (d) => `«${d || 'Un file'}» è cambiato mentre lo inviavo: riprova quando non è più in uso.`,
+  VERIFY_MISMATCH: (d) => `I dati arrivati${d ? ` di «${d}»` : ''} non coincidono con quelli inviati: il file è stato scartato. Riprova.`,
+  ECONNRESET: () => 'La connessione si è interrotta: controlla che entrambi siano sulla stessa rete e riprova.',
+  ECONNREFUSED: () => 'Il dispositivo non risponde: WaveDrop è aperto?',
+};
+
+function failureHint(reason, detail) {
+  const f = FAILURE_HINT[reason] || (AIRDROP_HINT[reason] && (() => AIRDROP_HINT[reason]));
+  return f ? f(detail) : null;
+}
+
+// "· verificato ✓", "· 3 saltati": what a finished transfer adds to its line.
+function finishNotes(v) {
+  return [v.verified ? 'verificato ✓' : null, v.skipped ? `${v.skipped} ${v.skipped === 1 ? 'saltato' : 'saltati'}` : null].filter(Boolean);
+}
 
 // Longer explanations for the toast, where there is room.
 const AIRDROP_HINT = {

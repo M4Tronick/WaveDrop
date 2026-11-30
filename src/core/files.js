@@ -5,8 +5,9 @@ const fsp = fs.promises;
 const path = require('path');
 
 const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
-const MAX_FILES = 10000;
+const MAX_FILES = 100_000;
 const MAX_DEPTH = 32;
+const SCAN_PARALLEL = 16;
 
 function sanitizeSegment(segment) {
   let s = segment.replace(/[<>:"|?*\u0000-\u001f]/g, '_').replace(/[. ]+$/g, '').trim();
@@ -26,26 +27,90 @@ function sanitizeRelPath(name) {
   return segments.length ? segments.join('/') : 'file';
 }
 
+// At most n of the wrapped calls run at once. Only leaf filesystem calls go
+// through it (never the recursion), so it cannot deadlock.
+function limiter(n) {
+  let active = 0;
+  const queue = [];
+  const next = () => {
+    if (active >= n || !queue.length) return;
+    active++;
+    const { fn, resolve, reject } = queue.shift();
+    fn()
+      .then(resolve, reject)
+      .finally(() => {
+        active--;
+        next();
+      });
+  };
+  return (fn) =>
+    new Promise((resolve, reject) => {
+      queue.push({ fn, resolve, reject });
+      next();
+    });
+}
+
 // Expands dropped files and folders into a flat list. Folder contents keep
-// their path relative to the dropped folder's parent.
-async function collectFiles(inputs) {
-  const out = [];
-  async function walk(abs, rel, depth) {
-    if (out.length >= MAX_FILES) throw new Error('Troppi file (massimo 10.000)');
-    const st = await fsp.stat(abs);
-    if (st.isDirectory()) {
-      if (depth >= MAX_DEPTH) return;
-      const names = (await fsp.readdir(abs)).sort((a, b) => a.localeCompare(b));
-      for (const name of names) await walk(path.join(abs, name), `${rel}/${name}`, depth + 1);
-    } else if (st.isFile()) {
-      out.push({ abs, name: rel, size: st.size });
+// their path relative to the dropped folder's parent, in name order.
+//
+// One bad entry no longer stops the whole send: what cannot be read (no
+// permission, in use, a broken link) is left out and reported in `skipped`,
+// and links or junctions inside a folder are not followed (Windows keeps some
+// in Documents, like "Immagini" → Pictures, that cannot even be listed, and a
+// link to a parent folder would repeat it 32 times). A link dropped directly
+// is followed: that is what the user picked.
+async function collectFiles(inputs, { checkReadable = true } = {}) {
+  const run = limiter(SCAN_PARALLEL);
+  const skipped = [];
+  let count = 0;
+  const skip = (rel, err) => skipped.push({ name: rel, reason: (err && err.code) || 'UNREADABLE' });
+
+  async function walk(abs, rel, depth, picked) {
+    let st;
+    try {
+      st = await run(() => fsp.lstat(abs));
+      if (st.isSymbolicLink()) {
+        if (!picked) return skipped.push({ name: rel, reason: 'LINK' }), [];
+        st = await run(() => fsp.stat(abs));
+      }
+    } catch (err) {
+      return skip(rel, err), [];
     }
+    if (st.isDirectory()) {
+      if (depth >= MAX_DEPTH) return skipped.push({ name: rel, reason: 'DEEP' }), [];
+      let names;
+      try {
+        names = (await run(() => fsp.readdir(abs))).sort((a, b) => a.localeCompare(b));
+      } catch (err) {
+        return skip(rel, err), [];
+      }
+      const parts = await Promise.all(names.map((name) => walk(path.join(abs, name), `${rel}/${name}`, depth + 1, false)));
+      return parts.flat();
+    }
+    if (!st.isFile()) return [];
+    if (checkReadable) {
+      // Opening now catches files locked by another program or without
+      // permission, which would otherwise break the transfer halfway.
+      try {
+        await run(async () => (await fsp.open(abs, 'r')).close());
+      } catch (err) {
+        return skip(rel, err), [];
+      }
+    }
+    if (++count > MAX_FILES) {
+      const err = new Error(`Troppi file (massimo ${MAX_FILES.toLocaleString('it-IT')})`);
+      err.code = 'TOO_MANY_FILES';
+      throw err;
+    }
+    return [{ abs, name: rel, size: st.size, mtimeMs: st.mtimeMs }];
   }
+
+  const files = [];
   for (const input of inputs) {
     const abs = path.resolve(input);
-    await walk(abs, path.basename(abs), 0);
+    files.push(...(await walk(abs, path.basename(abs), 0, true)));
   }
-  return out;
+  return { files, skipped };
 }
 
 const exists = (p) => fs.existsSync(p) || fs.existsSync(`${p}.wavedrop-part`);
@@ -70,4 +135,4 @@ function isInside(child, parent) {
   return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
-module.exports = { sanitizeRelPath, collectFiles, uniquePath, isInside };
+module.exports = { sanitizeRelPath, collectFiles, uniquePath, isInside, MAX_FILES };

@@ -130,7 +130,14 @@ AirDrop usa Bluetooth LE per farsi trovare, una rete Wi-Fi diretta tra dispositi
 - **Trasferimenti** (`src/core/transfer.js`, `src/shared/protocol.js`):
   - richiesta cifrata (`/Ask`), legata alle chiavi dei due contatti;
   - risposta con una chiave effimera, che dà forward secrecy;
-  - file a blocchi da 1 MiB cifrati con **ChaCha20-Poly1305** (`/Chunk`). Un blocco alterato interrompe il trasferimento.
+  - file a blocchi da 1 MiB cifrati con **ChaCha20-Poly1305** (`/Chunk`). Un blocco alterato interrompe il trasferimento;
+  - **verifica di ogni file:** chi invia calcola lo SHA-256 di quello che legge e lo manda, firmato con la chiave della sessione, insieme all'ultimo blocco. Chi riceve calcola lo SHA-256 di quello che ha scritto su disco e controlla la dimensione finale; se non coincidono il file viene scartato. La risposta riporta lo SHA-256 di chi riceve, così anche chi invia sa che i dati coincidono. Nelle notifiche e nella Cronologia compare **verificato ✓**. Le versioni precedenti e le app per telefono ignorano il controllo e funzionano come prima;
+  - i file piccoli partono a gruppi di 8, quelli grandi uno alla volta.
+- **Cartelle:**
+  - fino a 100.000 file per invio; le versioni precedenti alla 1.1.1 ne ricevono al massimo 10.000;
+  - collegamenti e giunzioni dentro una cartella non vengono seguiti (Windows ne tiene alcuni in Documenti, come «Immagini», che non si possono leggere). I file che non si possono aprire, perché in uso o senza permessi, vengono saltati e contati nella notifica invece di bloccare tutto;
+  - un file modificato mentre parte interrompe l'invio con il suo nome;
+  - prima di accettare, chi riceve controlla di avere abbastanza spazio libero.
 - **Solo contatti:** gli annunci contengono solo un numero casuale e un'etichetta per ciascun contatto. Chi non è un contatto non vede né nome né chiave e non può collegare due annunci tra loro.
 - **Telefono** (`src/core/mobile.js`, `src/web/`): app web servita dal PC, che usa la stessa crittografia in JavaScript.
 - **Da telefono a telefono** (`android/…/net/PeerServer.kt`, `ios/Sources/WaveDropKit/PeerCore.swift`):

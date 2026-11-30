@@ -1,0 +1,57 @@
+'use strict';
+
+// Two TransferServices on 127.0.0.1, already paired and trusting each other,
+// each saving into its own temporary folder. For end-to-end transfer tests.
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { loadIdentity, Contacts } = require('../../src/core/store');
+const { TransferService } = require('../../src/core/transfer');
+
+async function makeNode(name, root) {
+  const dir = fs.mkdtempSync(path.join(root, `${name}-`));
+  const saveDir = path.join(dir, 'Ricevuti');
+  const identity = loadIdentity(dir);
+  const contacts = new Contacts(dir, identity);
+  const finished = [];
+  const service = new TransferService({
+    identity,
+    contacts,
+    profile: () => ({ name, platform: 'win32', color: 0 }),
+    visibility: () => 'everyone',
+    hello: () => null,
+    avatarFile: () => null,
+    thumbnail: async () => null,
+    autoAccept: () => true,
+    defaultSaveDir: () => saveDir,
+    onFinished: (h) => finished.push(h),
+  });
+  await service.start(0);
+  return { name, dir, saveDir, identity, contacts, service, finished };
+}
+
+async function pairedNodes(root = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-e2e-'))) {
+  const a = await makeNode('A', root);
+  const b = await makeNode('B', root);
+  for (const [me, other] of [[a, b], [b, a]]) {
+    me.contacts.upsert({ id: other.identity.id, pk: Buffer.from(other.identity.pk).toString('base64'), name: other.name, platform: 'win32', kind: 'desktop', trusted: true });
+  }
+  const peerOf = (n) => ({ id: n.identity.id, name: n.name, address: '127.0.0.1', port: n.service.port });
+  const stop = () => {
+    a.service.stop();
+    b.service.stop();
+  };
+  return { root, a, b, peerOf, stop };
+}
+
+// Sends and resolves with the final outgoing view and the receiver's last entry.
+async function sendAndWait(from, to, peer, opts) {
+  const id = await from.service.send(peer, opts);
+  const out = from.service.viewOutgoing(from.service.outgoing.get(id));
+  // The receiver finishes its last write just before replying to the last chunk.
+  for (let i = 0; i < 200 && !to.finished.length; i++) await new Promise((r) => setTimeout(r, 20));
+  return { out, received: to.finished[to.finished.length - 1] || null };
+}
+
+module.exports = { pairedNodes, sendAndWait };
