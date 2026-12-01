@@ -307,6 +307,7 @@ $('#history-clear').addEventListener('click', () => {
 });
 
 $('#reset-identity').addEventListener('click', () => wave.resetIdentity());
+$('#open-log').addEventListener('click', () => wave.openTransferLog());
 
 // ───────── about ─────────
 

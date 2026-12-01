@@ -154,8 +154,10 @@
           </select>
         </label>
       </div>
-      <h2>Velocità</h2>
+      <h2>Trasferimenti</h2>
       <div class="group">
+        <label class="row"><span class="grow">Riprendi da solo gli invii interrotti<span class="hint">Se la connessione cade, l'invio riprova da solo e, se l'altro dispositivo sparisce, riparte appena torna. Una pausa chiesta da te aspetta invece «Riprendi».</span></span><input type="checkbox" class="switch" data-key="autoResume"></label>
+        <div class="row"><span class="grow">Registro delle interruzioni<span class="hint">Quando e perché un trasferimento si è fermato, con il motivo tecnico (per esempio ECONNRESET: connessione azzerata dalla rete).</span></span><button class="btn" id="open-log">Apri</button></div>
         <label class="row">
           <span class="grow">Invio parallelo<span class="hint">Quanti pezzi e file viaggiano insieme verso un PC. «Massimo» sfrutta meglio reti cablate veloci e dischi SSD; «Ridotto» è più gentile con reti lente e dischi meccanici.</span></span>
           <select data-key="parallel">

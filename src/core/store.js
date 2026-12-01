@@ -166,9 +166,40 @@ class History {
   }
 }
 
-// A list kept in a JSON file (interrupted sends, half receptions).
+// A list kept in a JSON file (interrupted sends, half receptions). Saved often
+// while a transfer runs, so writes are asynchronous and coalesced: a big list
+// written synchronously every second could stall the app and its transfers.
+// saveSync is for when the app is closing.
 function listStore(file) {
-  return { load: () => readJson(file, []), save: (list) => writeJson(file, list) };
+  let next = null;
+  let writing = false;
+  const flush = async () => {
+    if (writing || next === null) return;
+    writing = true;
+    const data = JSON.stringify(next);
+    next = null;
+    try {
+      await fs.promises.mkdir(path.dirname(file), { recursive: true });
+      await fs.promises.writeFile(`${file}.tmp`, data);
+      await fs.promises.rename(`${file}.tmp`, file);
+    } catch {
+      // A later save tries again.
+    } finally {
+      writing = false;
+      if (next !== null) flush();
+    }
+  };
+  return {
+    load: () => readJson(file, []),
+    save: (list) => {
+      next = list;
+      flush();
+    },
+    saveSync: (list) => {
+      next = null;
+      writeJson(file, list);
+    },
+  };
 }
 
 module.exports = { loadIdentity, resetIdentity, Contacts, History, listStore };

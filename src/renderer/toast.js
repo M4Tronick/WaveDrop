@@ -161,6 +161,19 @@ function contentFor(v, card) {
       };
     case 'interrupted': {
       const progress = `${pct(v.progress)} inviato`;
+      if (v.retryAt) {
+        const secs = Math.max(1, Math.round((v.retryAt - Date.now()) / 1000));
+        return {
+          wrap: true,
+          headline: ['Connessione con ', who, ' persa'],
+          meta: `${pauseReason(v.reason)} · ${progress} · riprova da solo tra ${secs} s (tentativo ${v.retries})`,
+          progress: v.progress,
+          actions: [
+            ['Pausa', () => wave.holdTransfer(v.id)],
+            ['Riprendi ora', () => wave.resumeTransfer(v.id), 'primary'],
+          ],
+        };
+      }
       if (v.autoResume) {
         return { wrap: true, headline: ['Invio a ', who, ' in attesa'], meta: `${progress} · riparte da solo appena ${v.peerName} è di nuovo in rete`, actions: [['Scarta', () => wave.discardTransfer(v.id)]] };
       }
@@ -298,7 +311,7 @@ wave.on('toasts', ({ items: views, sound, corner: where = 'top-right' }) => {
     }
     // Rebuilt only when what it shows changes (another transfer, another state);
     // otherwise just the line and the bar move.
-    const key = `${v.kind}:${v.id}:${v.status}:${v.kind === 'pairing' ? v.attempts : ''}:${v.peerBack ? 1 : 0}:${v.autoResume ? 1 : 0}`;
+    const key = `${v.kind}:${v.id}:${v.status}:${v.kind === 'pairing' ? v.attempts : ''}:${v.peerBack ? 1 : 0}:${v.autoResume ? 1 : 0}:${v.retryAt || 0}:${v.reason || ''}`;
     if (card.dataset.key !== key) {
       card.dataset.key = key;
       build(card, v);

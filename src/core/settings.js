@@ -27,6 +27,7 @@ class Settings {
       bluetooth: true,
       autoUpdate: true, // check the GitHub releases for new versions
       parallel: 'auto', // how much travels at once: low | auto | max (see transfer.js)
+      autoResume: true, // sends cut off by the network resume by themselves
       toastCorner: 'top-right', // where notifications appear: top-/bottom- left/right
       toastProgress: 'show', // during transfers: show the progress card, or 'hide' it until the end
       theme: 'system', // system | light | dark

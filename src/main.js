@@ -16,6 +16,7 @@ const {
   clipboard,
   safeStorage,
   Notification,
+  powerSaveBlocker,
 } = require('electron');
 const fs = require('fs');
 const os = require('os');
@@ -144,6 +145,11 @@ async function init() {
     profile: () => ({ name: settings.get('name'), platform: process.platform, color: settings.get('color') }),
     visibility: () => settings.get('visibility'),
     parallel: () => settings.get('parallel'),
+    autoResume: () => settings.get('autoResume') !== false,
+    findPeer: (id) => {
+      const p = findPeer(id);
+      return p && (p.transport || 'lan') === 'lan' ? p : null;
+    },
     jobsStore: listStore(path.join(userData, 'jobs.json')), // interrupted sends
     resumeStore: listStore(path.join(userData, 'resume.json')), // half receptions
     hello: () => discovery.hello(),
@@ -192,6 +198,7 @@ async function init() {
   });
   transfers.on('incoming:update', onIncomingUpdate);
   transfers.on('outgoing:update', onOutgoingUpdate);
+  transfers.on('log', (t) => logTransfer('out', t.peerName, t.status, t.cause || t.reason, t.sent, t.total, t.hiccups));
 
   ble = new Ble(BLE_EXE);
   ble.on('state', () => {
@@ -414,7 +421,8 @@ function refreshPeers() {
     for (const t of transfers.deviceBack(id)) {
       const peer = findPeer(id);
       if (t.autoResume && peer) {
-        t.autoResume = false; // the user already said "Riprendi"
+        // "Riprendi" was pressed while it was away, or it broke off on its own
+        // and automatic resume is on: continue without asking.
         transfers.resume(t.id, peer);
         continue;
       }
@@ -684,6 +692,11 @@ function onPairing(p) {
 }
 
 function onIncomingUpdate(entry) {
+  keepAwake();
+  if ((entry.status === 'interrupted' || entry.status === 'failed') && !entry.logged) {
+    entry.logged = true;
+    logTransfer('in', entry.contact.name, entry.status, entry.error, entry.received, entry.totalSize);
+  }
   pushIslandActivity(ACTIVE.has(entry.status) ? null : entry.status);
   if (entry.status === 'done' && !entry.afterDone) {
     entry.afterDone = true;
@@ -776,7 +789,34 @@ function pushIslandActivity(ended) {
   island.webContents.send('island:activity', { active: count > 0, progress: total ? done / total : 0, flash });
 }
 
+// While files move, Windows must not put the PC to sleep: a long send that
+// stopped "every so often by itself" was often the PC going on standby.
+let awake = null;
+function keepAwake() {
+  const busy =
+    [...transfers.outgoing.values()].some((t) => ['sending', 'waiting', 'preparing', 'queued'].includes(t.status)) ||
+    [...transfers.incoming.values()].some((e) => e.status === 'receiving');
+  if (busy && awake === null) awake = powerSaveBlocker.start('prevent-app-suspension');
+  else if (!busy && awake !== null) {
+    powerSaveBlocker.stop(awake);
+    awake = null;
+  }
+}
+
+// Interruptions and failures, with the technical reason, in transfers.log in
+// the settings folder: what to look at when transfers break off by themselves.
+function logTransfer(dir, peer, status, cause, done, total, hiccups) {
+  try {
+    const file = path.join(app.getPath('userData'), 'transfers.log');
+    const pct = total ? `${Math.floor((done / total) * 100)}%` : '';
+    const line = `${new Date().toISOString()} ${dir === 'out' ? 'invio a' : 'ricezione da'} ${peer}: ${status} ${cause || ''} ${pct}${hiccups ? ` (${hiccups} blocchi ritentati)` : ''}\n`;
+    fs.appendFileSync(file, line);
+    if (fs.statSync(file).size > 512 * 1024) fs.writeFileSync(file, fs.readFileSync(file, 'utf8').slice(-256 * 1024));
+  } catch {}
+}
+
 function onOutgoingUpdate(t) {
+  keepAwake();
   broadcast('outgoing', transfers.listOutgoing());
   pushIslandActivity(ACTIVE.has(t.status) ? null : t.status);
   // The code has to be typed somewhere: bring the overlay up for it.
@@ -930,6 +970,7 @@ function cleanPatch(patch = {}) {
   if (Number.isInteger(patch.color) && patch.color >= 0 && patch.color < 8) out.color = patch.color;
   ['askWhere', 'senderFolders', 'autoAcceptTrusted', 'sound', 'island', 'bluetooth', 'loginItem', 'sendTo', 'autoUpdate'].forEach(bool);
   if (['low', 'auto', 'max'].includes(patch.parallel)) out.parallel = patch.parallel;
+  bool('autoResume');
   if (TOAST_CORNERS.includes(patch.toastCorner)) out.toastCorner = patch.toastCorner;
   if (['show', 'hide'].includes(patch.toastProgress)) out.toastProgress = patch.toastProgress;
   if (airdrop) bool('airdrop');
@@ -1167,6 +1208,12 @@ ipcMain.handle('transfer:resume', (_e, id) => {
   }
   transfers.resume(id, peer);
   return true;
+});
+ipcMain.handle('transfer:hold', (_e, id) => transfers.hold(id));
+ipcMain.handle('transfers:log', () => {
+  const file = path.join(app.getPath('userData'), 'transfers.log');
+  if (!fs.existsSync(file)) fs.writeFileSync(file, '');
+  return shell.openPath(file);
 });
 ipcMain.handle('transfer:discard', (_e, id) => {
   transfers.discard(id);

@@ -60,6 +60,11 @@ const CHUNK_TIMEOUT_MS = 30_000; // a chunk that gets no answer: the link is gon
 const RESUME_KEEP_MS = 7 * 24 * 60 * 60_000; // half-received files wait this long
 const CHECKPOINT_MS = 1000; // how often a transfer in progress notes where it is
 const GROUP_KEEP_MS = 6 * 60 * 60_000; // later parts of an accepted group need no click
+const CHUNK_RETRIES = 4; // attempts after the first, for one chunk
+// Errors worth trying the same chunk again for: the request may not even
+// have reached the other side.
+const RETRY_ERRORS = new Set(['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'TIMEOUT', 'ECONNABORTED', 'ECONNREFUSED', 'UNREACHABLE', 'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN']);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Failures of the link rather than of the transfer: the send waits to resume.
 const LINK_ERRORS = new Set(['UNREACHABLE', 'CONNECTION', 'TIMEOUT', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN', 'ECONNABORTED']);
 const CONNECT_TIMEOUT_MS = 8000; // a LAN device answers in milliseconds; a firewall never
@@ -271,6 +276,8 @@ class TransferService extends EventEmitter {
     this.defaultSaveDir = o.defaultSaveDir;
     this.onFinished = o.onFinished || (() => {});
     this.parallel = o.parallel || (() => 'auto'); // low | auto | max
+    this.autoResume = o.autoResume || (() => true); // retry broken sends by themselves
+    this.findPeer = o.findPeer || (() => null); // where a device is now (it may have moved)
     this.mobile = null; // set by MobileHub
     this.airdrop = null; // AirDropBridge, set by main on Linux (see airdrop.js)
     this.incoming = new Map();
@@ -296,7 +303,11 @@ class TransferService extends EventEmitter {
       });
     });
     this.server.requestTimeout = 0; // /Ask waits for a human; /m/events is long-lived
-    this.server.headersTimeout = 30_000;
+    // Idle connections stay open a good while: with Node's default (5 s) the
+    // sender could reuse one just as we closed it ("socket hang up") and the
+    // transfer stopped for nothing.
+    this.server.keepAliveTimeout = 65_000;
+    this.server.headersTimeout = 70_000;
     const listen = (port) =>
       new Promise((resolve, reject) => {
         const onError = (err) => reject(err);
@@ -328,12 +339,12 @@ class TransferService extends EventEmitter {
       t.abort.abort();
       t.codeWaiter?.reject(codeError('ABORTED'));
     }
-    this._saveJobs();
+    this._saveJobs(true);
     for (const e of this.incoming.values()) {
       if (e.status === 'receiving' && e.rid) {
         e.status = 'interrupted';
         e.error = 'WaveDrop è stato chiuso';
-        this._keepForResume(e);
+        this._keepForResume(e, true);
       } else if (ACTIVE.has(e.status)) this.cancelIncoming(e.id);
     }
     this.mobile?.stop();
@@ -706,6 +717,13 @@ class TransferService extends EventEmitter {
   async _chunk(req, res, q) {
     const entry = this.incoming.get(q.get('s'));
     if (!entry) return reply(res, 401);
+    if (entry.status === 'done') {
+      // A copy sent again after its answer got lost, when everything had
+      // already arrived (the other chunks finished the job): all is well.
+      const done = entry.files[Number(q.get('f'))];
+      req.resume();
+      if (done && done.done) return reply(res, 200, q.get('last') === '1' ? { ok: true, dup: true, sha256: done.sha256 } : { ok: true, dup: true });
+    }
     if (entry.status !== 'receiving' || !entry.key) {
       req.resume();
       return reply(res, 410, { reason: entry.status });
@@ -715,7 +733,17 @@ class TransferService extends EventEmitter {
     const c = Number(q.get('c'));
     const last = q.get('last') === '1';
     const file = entry.files[f];
-    if (!file || file.done || !Number.isInteger(c) || c < file.next || c >= file.next + WINDOW || file.pending.has(c)) {
+    // A chunk sent again after a network hiccup (its answer was lost): we
+    // already have it, say so; the last one of a file brings its SHA-256 again.
+    if (file && Number.isInteger(c) && (file.done || c < file.next)) {
+      req.resume();
+      return reply(res, 200, file.done && last ? { ok: true, dup: true, sha256: file.sha256 } : { ok: true, dup: true });
+    }
+    if (file && file.pending.has(c)) {
+      req.resume();
+      return reply(res, 409, { reason: 'busy' }); // the first copy is still being written
+    }
+    if (!file || !Number.isInteger(c) || c >= file.next + WINDOW) {
       req.resume();
       return reply(res, 409, { reason: 'order' });
     }
@@ -809,7 +837,7 @@ class TransferService extends EventEmitter {
     this._touchIdle(entry);
     // Now and then, note on disk how far we are: if this PC goes off without
     // warning (a crash, a power cut), the transfer can still resume.
-    if (entry.rid && Date.now() - (entry.checkpoint || 0) > CHECKPOINT_MS) {
+    if (entry.rid && Date.now() - (entry.checkpoint || 0) > CHECKPOINT_MS * Math.max(1, entry.files.length / 1000)) {
       entry.checkpoint = Date.now();
       this._keepForResume(entry);
     }
@@ -909,7 +937,7 @@ class TransferService extends EventEmitter {
 
   // What a broken reception has, kept on disk with its half files until the
   // sender comes back (or RESUME_KEEP_MS passes).
-  _keepForResume(entry) {
+  _keepForResume(entry, sync = false) {
     const state = {
       key: `${entry.contact.id}|${entry.rid}`,
       sender: entry.contact.id,
@@ -932,7 +960,7 @@ class TransferService extends EventEmitter {
       })),
     };
     this.resumeIn.set(state.key, state);
-    this._saveResume();
+    this._saveResume(sync);
   }
 
   async _restore(entry, state) {
@@ -1011,8 +1039,10 @@ class TransferService extends EventEmitter {
     if (list.length !== this.resumeIn.size) this._saveResume();
   }
 
-  _saveResume() {
-    this.resumeStore?.save([...this.resumeIn.values()]);
+  _saveResume(sync = false) {
+    const list = [...this.resumeIn.values()];
+    if (sync && this.resumeStore?.saveSync) this.resumeStore.saveSync(list);
+    else this.resumeStore?.save(list);
   }
 
   async _discardPartials(entry) {
@@ -1185,7 +1215,11 @@ class TransferService extends EventEmitter {
   resume(id, peer) {
     const t = this.outgoing.get(id);
     if (!t || t.status !== 'interrupted') return null;
+    clearTimeout(t.retryTimer);
     Object.assign(t, {
+      retryAt: null,
+      autoResume: false,
+      sentAtResume: t.sent,
       status: 'queued',
       reason: null,
       detail: null,
@@ -1203,9 +1237,43 @@ class TransferService extends EventEmitter {
   discard(id) {
     const t = this.outgoing.get(id);
     if (!t || t.status !== 'interrupted') return;
+    clearTimeout(t.retryTimer);
     this.outgoing.delete(id);
     this._saveJobs();
     this.emit('outgoing:update', { ...t, status: 'cancelled' });
+  }
+
+  /** Holds an interrupted send that was retrying by itself: it waits for "Riprendi". */
+  hold(id) {
+    const t = this.outgoing.get(id);
+    if (!t || t.status !== 'interrupted') return;
+    clearTimeout(t.retryTimer);
+    Object.assign(t, { reason: 'paused', retryAt: null, autoResume: false });
+    this._saveJobs();
+    this._out(t, true);
+  }
+
+  // A send cut off by the network tries again by itself: after a pause that
+  // grows (3, 6, 12, 24, then every 30 s) while the device is still there,
+  // or as soon as it is back (main calls deviceBack). Only a pause the user
+  // asked for waits for "Riprendi".
+  _scheduleRetry(t) {
+    if (!this.autoResume() || this.stopping || t.reason === 'paused' || !this._resumable(t)) return;
+    clearTimeout(t.retryTimer);
+    t.retries = (t.retries || 0) + 1;
+    const delay = Math.min(30_000, 3000 * 2 ** (t.retries - 1));
+    t.retryAt = Date.now() + delay;
+    t.autoResume = true; // also: resume when the device shows up again
+    t.retryTimer = setTimeout(() => {
+      if (t.status !== 'interrupted' || this.stopping) return;
+      const peer = this.findPeer(t.peerId);
+      if (peer) this.resume(t.id, peer);
+      else {
+        t.retryAt = null; // not on the network now: deviceBack picks it up
+        this._out(t, true);
+      }
+    }, delay);
+    t.retryTimer.unref?.();
   }
 
   /** Marks the interrupted sends to a device that just came back; returns them. */
@@ -1276,6 +1344,7 @@ class TransferService extends EventEmitter {
       }
     } catch (err) {
       if (t.status === 'interrupted') return; // stop() already decided
+      t.cause = err.message && err.message !== err.code ? `${err.code || ''} ${err.message}`.trim() : err.code || null;
       const paused = t.abort.signal.aborted && t.accepted && !t.cancelForGood;
       if (this._resumable(t) && (paused || LINK_ERRORS.has(err.code))) {
         // Waits for the device (or the user) to continue it.
@@ -1303,11 +1372,14 @@ class TransferService extends EventEmitter {
     t.codeWaiter = null;
     t.endedAt = Date.now();
     if (t.status === 'done') t.sent = t.total;
+    if (t.status === 'interrupted') this._scheduleRetry(t); // before the UI hears of it
     this._out(t, true);
     if (t.status === 'interrupted') {
       this._saveJobs();
+      this.emit('log', t);
       return;
     }
+    if (t.status === 'failed') this.emit('log', t);
     if (t.resuming || t.accepted) this._saveJobs(); // it was in the list of resumable ones
     this.onFinished({
       direction: 'out',
@@ -1328,7 +1400,7 @@ class TransferService extends EventEmitter {
 
   // Interrupted sends (and ones still queued when the app closes) are kept
   // with their file list, so they can resume after a restart.
-  _saveJobs() {
+  _saveJobs(sync = false) {
     if (!this.jobsStore) return;
     const list = [];
     for (const t of this.outgoing.values()) {
@@ -1355,7 +1427,8 @@ class TransferService extends EventEmitter {
         startedAt: t.startedAt,
       });
     }
-    this.jobsStore.save(list);
+    if (sync && this.jobsStore.saveSync) this.jobsStore.saveSync(list);
+    else this.jobsStore.save(list);
   }
 
   _loadJobs() {
@@ -1370,6 +1443,7 @@ class TransferService extends EventEmitter {
         lastEmit: 0,
         endedAt: Date.now(),
         restored: true,
+        autoResume: j.reason !== 'paused' && this.autoResume(),
       });
     }
   }
@@ -1496,6 +1570,7 @@ class TransferService extends EventEmitter {
       file.from = start;
       (file.size <= SMALL_FILE ? small : big).push(f);
     });
+    t.meter = null; // the speed counts from here, not the bytes it already had
     this._out(t, true);
     let next = 0;
     let failure = null;
@@ -1603,7 +1678,7 @@ class TransferService extends EventEmitter {
         }
         const job = (async () => {
           const sealed = await sealChunkAsync(key, session, f, c, last, plain);
-          const r = await call(peer, 'POST', route, { body: sealed, signal: t.abort.signal, timeout: CHUNK_TIMEOUT_MS });
+          const r = await this._postChunk(peer, t, route, sealed);
           // 410: the reception is over; if it broke on their side it can resume.
           if (r.status === 410) throw codeError(r.body.reason === 'interrupted' || r.body.reason === 'failed' ? 'CONNECTION' : 'REMOTE_CANCELLED');
           if (r.status === 507) throw codeError('NO_SPACE');
@@ -1631,6 +1706,27 @@ class TransferService extends EventEmitter {
 
   // A send already accepted by a PC is paused, not lost (resume() continues
   // it); `forGood` really stops it.
+  // One chunk, tried again a few times when the network hiccups (Wi-Fi that
+  // drops a packet, a connection reset): only a link that stays down for good
+  // interrupts the transfer. The receiver answers a copy it already has with
+  // "ok", so sending one twice is harmless.
+  async _postChunk(peer, t, route, sealed) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const r = await call(peer, 'POST', route, { body: sealed, signal: t.abort.signal, timeout: CHUNK_TIMEOUT_MS });
+        if (r.status === 409 && r.body.reason === 'busy' && attempt < CHUNK_RETRIES) {
+          await sleep(300 * (attempt + 1));
+          continue;
+        }
+        return r;
+      } catch (err) {
+        if (t.abort.signal.aborted || attempt >= CHUNK_RETRIES || !RETRY_ERRORS.has(err.code)) throw err;
+        t.hiccups = (t.hiccups || 0) + 1;
+        await sleep(500 * 2 ** attempt); // 0.5, 1, 2, 4 s
+      }
+    }
+  }
+
   cancelOutgoing(id, forGood = false) {
     const t = this.outgoing.get(id);
     if (!t || !ACTIVE.has(t.status)) return;
@@ -1651,6 +1747,8 @@ class TransferService extends EventEmitter {
   _out(t, force = false) {
     const now = Date.now();
     if (t.status === 'sending') (t.meter = t.meter || new Meter()).add(t.sent, now);
+    // Moving again for a while: the next break starts the waits from scratch.
+    if (t.retries && t.status === 'sending' && t.sent - (t.sentAtResume || 0) > 32 * 1024 * 1024) t.retries = 0;
     if (!force && now - t.lastEmit < PROGRESS_MS) return;
     t.lastEmit = now;
     this.emit('outgoing:update', t);
@@ -1675,6 +1773,9 @@ class TransferService extends EventEmitter {
       peerBack: !!t.peerBack,
       transport: t.transport,
       autoResume: !!t.autoResume,
+      retryAt: t.retryAt || null,
+      retries: t.retries || 0,
+      hiccups: t.hiccups || 0,
       skippedList: (t.skipped || []).slice(0, 10),
       ...t.summary,
       progress: t.total ? t.sent / t.total : t.status === 'done' ? 1 : 0,

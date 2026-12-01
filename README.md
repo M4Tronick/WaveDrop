@@ -100,6 +100,9 @@ Come con il PC, tutto è cifrato end-to-end e il QR garantisce che le chiavi sia
   - Una sola notifica per dispositivo, aggiornata sul posto: mostra l'invio in corso, i successivi in coda (*+2 in coda*) e le parti, senza schede che entrano ed escono.
   - **Nascondi** la toglie di mezzo finché il trasferimento non finisce. Con *Durante i trasferimenti → Solo inizio e fine* lo fa sempre, e l'avanzamento resta nell'isola in alto.
   - In *Notifiche → Posizione sullo schermo* scegli l'angolo dello schermo.
+- **Ripresa automatica.** Se la rete singhiozza, il pezzo perso viene ritentato fino a 4 volte senza fermare niente; chi riceve riconosce le copie e non le scrive due volte. Se la connessione resta giù, l'invio riprova da solo dopo attese crescenti (3, 6, 12, 24 s, poi ogni 30 s) e riparte appena l'altro PC torna in rete, senza chiedere. Solo una **Pausa** chiesta da te aspetta *Riprendi*. Si disattiva in Impostazioni → Generale → *Riprendi da solo gli invii interrotti*.
+- **Niente standby a metà.** Finché ci sono trasferimenti in corso, WaveDrop chiede a Windows di non mettere il PC in sospensione: era una causa comune di invii lunghi che «si fermavano da soli».
+- **Registro.** Ogni interruzione finisce, con il motivo tecnico (per esempio `ECONNRESET`, `ECONNREFUSED`), in `transfers.log` nella cartella delle impostazioni: Impostazioni → Generale → *Registro delle interruzioni*.
 - **Perché no.** Ogni errore dice cosa è successo e con quale file. La notifica e la *Cronologia* (Perché?) elencano i file non inviati, con il motivo: in uso, senza permessi, collegamento di sistema, modificato durante l'invio.
 
 ### Aggiornamenti
