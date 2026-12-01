@@ -188,8 +188,8 @@ final class PeerBridge: PeerHost, @unchecked Sendable {
     func pairRequest(id: String, name: String, platform: String, url: String?) async { await hub?.peerPairRequest(id: id, name: name, platform: platform) }
     func offer(_ offer: IncomingOffer) async { await hub?.peerOffer(offer) }
     func progress(id: String, received: Int, total: Int) async { await hub?.peerProgress(id: id, received: received, total: total) }
-    func finished(id: String, status: InStatus, saved: [ReceivedFile], note: String?) async {
-        await hub?.peerFinished(id: id, status: status, saved: saved, note: note)
+    func finished(id: String, status: InStatus, saved: [ReceivedFile], note: String?, verified: Bool) async {
+        await hub?.peerFinished(id: id, status: status, saved: saved, note: note, verified: verified)
     }
     func keep(_ part: URL, name: String, size: Int) async throws -> ReceivedFile { try await Saver.keep(part, name: name, size: size) }
 }

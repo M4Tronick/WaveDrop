@@ -35,6 +35,8 @@ struct Transfer: Identifiable {
     var text: String?
     var thumbnail: UIImage?
     var files: [ReceivedFile] = []
+    /// Every file's SHA-256 matched on both sides.
+    var verified = false
 }
 
 /// A file picked on the iPhone, ready to send.
@@ -359,7 +361,7 @@ final class Hub: ObservableObject {
         }
     }
 
-    func peerFinished(id: String, status: InStatus, saved: [ReceivedFile], note: String?) {
+    func peerFinished(id: String, status: InStatus, saved: [ReceivedFile], note: String?, verified: Bool) {
         update(id) { t in
             switch status {
             case .done:
@@ -367,6 +369,7 @@ final class Hub: ObservableObject {
                 t.progress = 1
                 t.files = saved
                 t.note = t.size == 0 ? "Ricevuto" : nil
+                t.verified = verified
             case .declined:
                 t.status = .declined
                 t.note = note ?? "Rifiutato"
@@ -483,9 +486,12 @@ final class Hub: ObservableObject {
         update(id) { $0.status = .sending; $0.note = nil }
         do {
             var sent = 0
+            var verified = 0
             for (f, file) in files.enumerated() {
                 let handle = try FileHandle(forReadingFrom: file.url)
                 defer { try? handle.close() }
+                var hash = Proto.FileHash()
+                let short = file.name.split(separator: "/").last.map(String.init) ?? file.name
                 let count = Proto.chunkCount(file.size)
                 for c in 0..<count {
                     try Task.checkCancellation()
@@ -493,15 +499,31 @@ final class Hub: ObservableObject {
                     let chunk = try handle.read(upToCount: Proto.chunkSize) ?? Data()
                     let expected = last ? file.size - c * Proto.chunkSize : Proto.chunkSize
                     guard chunk.count == expected else { throw WaveError(message: "Il file è cambiato durante l'invio") }
+                    hash.update(chunk)
                     let sealedChunk = try Proto.sealChunk(answer.key, session: sessionId, file: f, index: c, last: last, chunk)
-                    let code = try await session.post("\(url)/Chunk?s=\(enc(sessionId))&f=\(f)&c=\(c)&last=\(last ? 1 : 0)", bytes: sealedChunk)
+                    var route = "\(url)/Chunk?s=\(enc(sessionId))&f=\(f)&c=\(c)&last=\(last ? 1 : 0)"
+                    var mine: String?
+                    if last {
+                        // The whole file's SHA-256, signed: the receiver compares it with what it wrote.
+                        let digest = hash.hex()
+                        mine = digest
+                        route += "&h=\(digest)&hm=\(enc(Proto.b64(Proto.verifyMac(answer.key, session: sessionId, file: f, hash: digest))))"
+                    }
+                    let (code, reply) = try await session.postChunk(route, bytes: sealedChunk)
                     if code == 410 { throw RemoteCancelled(note: to.cancelled) }
+                    if code == 422 { throw WaveError(message: "I dati arrivati non coincidono con «\(short)»: scartati. Riprova.") }
+                    if code == 507 { throw WaveError(message: "Sul dispositivo che riceve non c'è abbastanza spazio libero") }
                     guard code == 200 else { throw WaveError(message: "Invio interrotto (errore \(code))") }
+                    if last, let theirs = jsonObject(reply)["sha256"] as? String {
+                        guard theirs == mine else { throw WaveError(message: "I dati arrivati non coincidono con «\(short)»") }
+                        verified += 1
+                    }
                     sent += chunk.count
                     update(id) { $0.progress = total > 0 ? Double(sent) / Double(total) : 1 }
                 }
             }
-            update(id) { $0.status = .done; $0.progress = 1; $0.note = nil }
+            let all = verified == files.count
+            update(id) { $0.status = .done; $0.progress = 1; $0.note = nil; $0.verified = all }
         } catch {
             if Task.isCancelled {
                 let http = session
@@ -603,6 +625,26 @@ extension URLSession {
 
     func get(_ url: String) async throws -> (Int, Data) {
         let (data, response) = try await data(from: URL(string: url)!)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+    }
+
+    /// GET that also returns the response headers, with lowercased names.
+    func getWithHeaders(_ url: String) async throws -> (Int, Data, [String: String]) {
+        let (data, response) = try await data(from: URL(string: url)!)
+        let http = response as? HTTPURLResponse
+        var headers: [String: String] = [:]
+        for (k, v) in http?.allHeaderFields ?? [:] {
+            if let k = k as? String, let v = v as? String { headers[k.lowercased()] = v }
+        }
+        return (http?.statusCode ?? 0, data, headers)
+    }
+
+    /// POST of a chunk, returning the status and the JSON answer.
+    func postChunk(_ url: String, bytes: Data) async throws -> (Int, Data) {
+        var request = URLRequest(url: URL(string: url)!)
+        request.httpMethod = "POST"
+        request.setValue("application/octet-stream", forHTTPHeaderField: "content-type")
+        let (data, response) = try await upload(for: request, from: bytes)
         return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
     }
 }
@@ -759,7 +801,8 @@ final class PcLink {
     func accept(id: String) async throws {
         guard let hub, let offer = offers[id] else { throw WaveError(message: "L'offerta non è più valida.") }
         defer { offers[id] = nil }
-        let answer = try Proto.answerSeal(k1: offer.opened.k1, eA: offer.opened.eA, peerPk: pc.pkData, answer: ["accepted": true])
+        // verify: 1 tells the PC we will report each file's SHA-256 when done.
+        let answer = try Proto.answerSeal(k1: offer.opened.k1, eA: offer.opened.eA, peerPk: pc.pkData, answer: ["accepted": true, "verify": 1])
         let (status, _) = try await hub.session.post("\(pc.url)/m/answer", json: ["offer": id, "e": answer.e, "ct": answer.ct])
         guard status == 200 else { throw WaveError(message: "L'offerta non è più valida.") }
         if offer.files.isEmpty {
@@ -774,27 +817,45 @@ final class PcLink {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(id)
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temp) }
+        var hashes: [String] = []
+        var verified = 0
         do {
             for (f, file) in offer.files.enumerated() {
                 let part = temp.appendingPathComponent("\(f).part")
                 FileManager.default.createFile(atPath: part.path, contents: nil)
                 let handle = try FileHandle(forWritingTo: part)
                 defer { try? handle.close() }
+                var hash = Proto.FileHash()
                 let count = Proto.chunkCount(file.size)
                 for c in 0..<count {
                     try Task.checkCancellation()
-                    let (code, data) = try await hub.session.get("\(pc.url)/m/chunk?o=\(enc(id))&f=\(f)&c=\(c)")
+                    let last = c == count - 1
+                    let (code, data, headers) = try await hub.session.getWithHeaders("\(pc.url)/m/chunk?o=\(enc(id))&f=\(f)&c=\(c)")
                     if code == 410 { throw RemoteCancelled() }
                     guard code == 200 else { throw WaveError(message: "Download interrotto (errore \(code))") }
-                    let plain = try Proto.openChunk(answer.key, session: id, file: f, index: c, last: c == count - 1, data)
+                    let plain = try Proto.openChunk(answer.key, session: id, file: f, index: c, last: last, data)
                     try handle.write(contentsOf: plain)
+                    hash.update(plain)
                     got += plain.count
                     hub.update(id) { $0.progress = total > 0 ? Double(got) / Double(total) : 1 }
+                    if last {
+                        let mine = hash.hex()
+                        hashes.append(mine)
+                        let theirs = pcHash(headers, key: answer.key, offer: id, file: f)
+                        if let theirs, theirs != mine {
+                            await reportHashes(id, key: answer.key, count: offer.files.count, hashes: hashes)
+                            let short = file.name.split(separator: "/").last.map(String.init) ?? file.name
+                            throw WaveError(message: "I dati di «\(short)» non coincidono con quelli inviati dal PC: file scartato")
+                        }
+                        if theirs != nil { verified += 1 }
+                    }
                 }
                 try handle.close()
                 received.append(try await Saver.keep(part, name: file.name, size: file.size))
             }
-            hub.update(id) { $0.status = .done; $0.progress = 1; $0.files = received }
+            await reportHashes(id, key: answer.key, count: offer.files.count, hashes: hashes)
+            let all = verified == offer.files.count
+            hub.update(id) { $0.status = .done; $0.progress = 1; $0.files = received; $0.verified = all }
         } catch {
             if Task.isCancelled {
                 let mac = Proto.b64(Proto.mac(answer.key, Proto.lv("wd-cancel", id)))
@@ -804,6 +865,20 @@ final class PcLink {
             }
             throw error
         }
+    }
+
+    /// The PC's SHA-256 of a file, from its last chunk's headers, if the PC signed it.
+    private func pcHash(_ headers: [String: String], key: Data, offer: String, file: Int) -> String? {
+        guard let h = headers["x-wd-sha256"], let mac = try? Proto.unb64(headers["x-wd-sha256-mac"] ?? "") else { return nil }
+        return Proto.sameBytes(mac, Proto.verifyMac(key, session: offer, file: file, hash: h)) ? h : nil
+    }
+
+    /// Tells the PC the SHA-256 of what we saved (a short list: one did not match).
+    private func reportHashes(_ offer: String, key: Data, count: Int, hashes: [String]) async {
+        guard let hub else { return }
+        let all = (0..<count).map { $0 < hashes.count ? hashes[$0] : "" }
+        let mac = Proto.b64(Proto.verifiedMac(key, session: offer, hashes: all))
+        _ = try? await hub.session.post("\(pc.url)/m/verified", json: ["offer": offer, "sha256": all, "mac": mac])
     }
 
     func decline(id: String) async {

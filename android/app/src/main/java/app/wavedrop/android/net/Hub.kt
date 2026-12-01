@@ -36,6 +36,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -62,6 +63,8 @@ data class Transfer(
     val thumbnail: String? = null,
     val saved: List<SavedFile> = emptyList(),
     val time: Long = System.currentTimeMillis(),
+    /** Every file's SHA-256 matched on both sides. */
+    val verified: Boolean = false,
 )
 
 data class PcState(val pc: Pc, val online: Boolean)
@@ -156,7 +159,7 @@ class Hub(private val context: Context, val store: Store) {
         override fun offer(offer: IncomingOffer) = onPhoneOffer(offer)
         override fun progress(id: String, received: Long, total: Long) =
             update(id) { it.copy(status = Status.RECEIVING, progress = if (total > 0) received.toFloat() / total else 1f, note = null) }
-        override fun finished(id: String, status: InStatus, saved: List<SavedFile>, note: String?) = onPhoneFinished(id, status, saved, note)
+        override fun finished(id: String, status: InStatus, saved: List<SavedFile>, note: String?, verified: Boolean) = onPhoneFinished(id, status, saved, note, verified)
         override fun sink(name: String, size: Long): FileSink<SavedFile> {
             val pending = Files.create(context, name)
             return object : FileSink<SavedFile> {
@@ -434,24 +437,44 @@ class Hub(private val context: Context, val store: Store) {
         update(id) { it.copy(status = Status.SENDING, note = null) }
         try {
             var sent = 0L
+            var verified = 0
             val buf = ByteArray(Proto.CHUNK_SIZE)
             items.forEachIndexed { f, item ->
+                val digest = MessageDigest.getInstance("SHA-256")
+                val shortName = item.name.substringAfterLast('/')
                 context.contentResolver.openInputStream(item.uri)!!.use { input ->
                     val count = Proto.chunkCount(item.size)
                     for (c in 0 until count) {
                         val last = c == count - 1
                         val len = if (last) (item.size - c * Proto.CHUNK_SIZE).toInt() else Proto.CHUNK_SIZE
                         readFully(input, buf, len)
+                        digest.update(buf, 0, len)
                         val body = Proto.sealChunk(answer.key, session, f, c, last, buf, len)
-                        val r = http.postBytes("$url/Chunk?s=${enc(session)}&f=$f&c=$c&last=${if (last) 1 else 0}", body)
+                        var route = "$url/Chunk?s=${enc(session)}&f=$f&c=$c&last=${if (last) 1 else 0}"
+                        var mine: String? = null
+                        if (last) {
+                            // The whole file's SHA-256, signed: the receiver compares it with what it wrote.
+                            mine = Proto.hex(digest.digest())
+                            route += "&h=$mine&hm=${enc(Proto.b64(Proto.verifyMac(answer.key, session, f, mine)))}"
+                        }
+                        val r = http.postBytes(route, body)
                         if (r.code == 410) throw RemoteCancelled(to.cancelled)
+                        if (r.code == 422) throw IOException("I dati arrivati non coincidono con «$shortName»: scartati. Riprova.")
+                        if (r.code == 507) throw IOException("Sul dispositivo che riceve non c'è abbastanza spazio libero")
                         if (r.code != 200) throw IOException("Invio interrotto (errore ${r.code})")
+                        if (last) {
+                            val theirs = r.json.optString("sha256")
+                            if (theirs.isNotEmpty()) {
+                                if (theirs != mine) throw IOException("I dati arrivati non coincidono con «$shortName»")
+                                verified++
+                            }
+                        }
                         sent += len
                         update(id) { it.copy(progress = if (total > 0) sent.toFloat() / total else 1f) }
                     }
                 }
             }
-            update(id) { it.copy(status = Status.DONE, progress = 1f, note = null) }
+            update(id) { it.copy(status = Status.DONE, progress = 1f, note = null, verified = verified == items.size) }
         } catch (e: CancellationException) {
             scope.launch { runCatching { http.postJson("$url/Cancel?s=${enc(session)}&t=${enc(token)}", JSONObject()) } }
             throw e
@@ -512,11 +535,11 @@ class Hub(private val context: Context, val store: Store) {
         Notifier.offer(context, o.id, o.senderName, "Vuole inviarti $what")
     }
 
-    private fun onPhoneFinished(id: String, status: InStatus, saved: List<SavedFile>, note: String?) {
+    private fun onPhoneFinished(id: String, status: InStatus, saved: List<SavedFile>, note: String?, verified: Boolean) {
         Notifier.clear(context, id)
         update(id) {
             when (status) {
-                InStatus.DONE -> it.copy(status = Status.DONE, progress = 1f, saved = saved, note = if (it.size == 0L) "Ricevuto" else null)
+                InStatus.DONE -> it.copy(status = Status.DONE, progress = 1f, saved = saved, note = if (it.size == 0L) "Ricevuto" else null, verified = verified)
                 InStatus.DECLINED -> it.copy(status = Status.DECLINED, note = note ?: "Rifiutato")
                 InStatus.CANCELLED -> if (it.status == Status.CANCELLED) it else it.copy(status = Status.CANCELLED, note = note)
                 InStatus.FAILED -> it.copy(status = Status.FAILED, note = note ?: "Non riuscito")
@@ -656,7 +679,8 @@ class PcLink(private val hub: Hub, private val context: Context, @Volatile var p
     suspend fun accept(id: String) {
         val offer = offers[id] ?: throw IOException("L'offerta non è più valida.")
         Notifier.clear(context, id)
-        val answer = Proto.answerSeal(offer.opened.k1, offer.opened.eA, pcPk, JSONObject().put("accepted", true))
+        // verify: 1 tells the PC we will report each file's SHA-256 when done.
+        val answer = Proto.answerSeal(offer.opened.k1, offer.opened.eA, pcPk, JSONObject().put("accepted", true).put("verify", 1))
         val r = hub.http.postJson("${pc.url}/m/answer", JSONObject().put("offer", id).put("e", answer.e).put("ct", answer.ct))
         if (r.code != 200) throw IOException("L'offerta non è più valida.")
         if (offer.files.isEmpty()) {
@@ -668,12 +692,15 @@ class PcLink(private val hub: Hub, private val context: Context, @Volatile var p
         hub.update(id) { it.copy(status = Status.RECEIVING, progress = 0f, note = null) }
         val total = offer.files.sumOf { it.second }
         val saved = mutableListOf<SavedFile>()
+        val hashes = mutableListOf<String>()
+        var verified = 0
         var got = 0L
         var pending: Files.Pending? = null
         try {
             for ((f, file) in offer.files.withIndex()) {
                 val (name, size) = file
                 val p = Files.create(context, name).also { pending = it }
+                val digest = MessageDigest.getInstance("SHA-256")
                 val count = Proto.chunkCount(size)
                 for (c in 0 until count) {
                     val last = c == count - 1
@@ -682,13 +709,25 @@ class PcLink(private val hub: Hub, private val context: Context, @Volatile var p
                     if (res.code != 200) throw IOException("Download interrotto (errore ${res.code})")
                     val plain = Proto.openChunk(answer.key, id, f, c, last, res.bytes)
                     p.output.write(plain)
+                    digest.update(plain)
                     got += plain.size
                     hub.update(id) { it.copy(progress = if (total > 0) got.toFloat() / total else 1f) }
+                    if (last) {
+                        val mine = Proto.hex(digest.digest())
+                        hashes += mine
+                        val theirs = pcHash(res, answer.key, id, f)
+                        if (theirs != null && theirs != mine) {
+                            reportHashes(id, answer.key, hashes)
+                            throw IOException("I dati di «${name.substringAfterLast('/')}» non coincidono con quelli inviati dal PC: file scartato")
+                        }
+                        if (theirs != null) verified++
+                    }
                 }
                 saved += Files.finish(context, p, size)
                 pending = null
             }
-            hub.update(id) { it.copy(status = Status.DONE, progress = 1f, saved = saved.toList()) }
+            reportHashes(id, answer.key, hashes)
+            hub.update(id) { it.copy(status = Status.DONE, progress = 1f, saved = saved.toList(), verified = verified == offer.files.size) }
         } catch (e: CancellationException) {
             pending?.let { Files.discard(context, it) }
             val mac = Proto.b64(Proto.mac(answer.key, Proto.lv("wd-cancel", id)))
@@ -700,6 +739,21 @@ class PcLink(private val hub: Hub, private val context: Context, @Volatile var p
         } finally {
             offers.remove(id)
         }
+    }
+
+    /** The PC's SHA-256 of a file, from its last chunk's headers, if the PC signed it. */
+    private fun pcHash(res: HttpResult, key: ByteArray, offerId: String, f: Int): String? {
+        val h = res.headers["x-wd-sha256"] ?: return null
+        val mac = runCatching { Proto.unb64(res.headers["x-wd-sha256-mac"] ?: "") }.getOrNull()
+        return h.takeIf { Proto.sameBytes(mac, Proto.verifyMac(key, offerId, f, h)) }
+    }
+
+    /** Tells the PC the SHA-256 of what we saved (a short list: one did not match). */
+    private suspend fun reportHashes(offerId: String, key: ByteArray, hashes: List<String>) {
+        val offer = offers[offerId] ?: return
+        val all = offer.files.indices.map { hashes.getOrElse(it) { "" } }
+        val mac = Proto.b64(Proto.verifiedMac(key, offerId, all))
+        runCatching { hub.http.postJson("${pc.url}/m/verified", JSONObject().put("offer", offerId).put("sha256", JSONArray(all)).put("mac", mac)) }
     }
 
     suspend fun decline(id: String) {

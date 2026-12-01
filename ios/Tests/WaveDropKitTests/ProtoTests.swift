@@ -71,6 +71,16 @@ final class ProtoTests: XCTestCase {
         XCTAssertEqual(Proto.b64(Proto.mac(answer.key, Proto.lv("wd-cancel", str("cancel", "offer")))), str("cancel", "mac"))
     }
 
+    func testWholeFileCheckMatchesJavaScript() throws {
+        let w = obj("verify")
+        let key = hex(w["key"] as! String)
+        var h = Proto.FileHash()
+        h.update(Data("ciao".utf8))
+        XCTAssertEqual(h.hex(), w["hash"] as? String)
+        XCTAssertEqual(Proto.b64(Proto.verifyMac(key, session: w["session"] as! String, file: w["file"] as! Int, hash: h.hex())), w["mac"] as? String)
+        XCTAssertEqual(Proto.b64(Proto.verifiedMac(key, session: w["session"] as! String, hashes: w["hashes"] as! [String])), w["verifiedMac"] as? String)
+    }
+
     func testOpensMessagesSealedByJavaScript() throws {
         let phone = keys("phone"), pc = keys("pc")
         let msg = obj("jsAsk")["msg"] as! [String: Any]

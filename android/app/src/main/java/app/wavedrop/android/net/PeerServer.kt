@@ -6,6 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStream
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -99,7 +100,8 @@ interface PeerHost<S> {
     fun pairRequest(id: String, name: String, platform: String, url: String?)
     fun offer(offer: IncomingOffer)
     fun progress(id: String, received: Long, total: Long)
-    fun finished(id: String, status: InStatus, saved: List<S>, note: String?)
+    /** [verified]: every file matched the sender's SHA-256 (false for senders that do not send one). */
+    fun finished(id: String, status: InStatus, saved: List<S>, note: String?, verified: Boolean)
     fun sink(name: String, size: Long): FileSink<S>
 }
 
@@ -114,6 +116,8 @@ class PeerServer<S>(private val host: PeerHost<S>) : HttpHandler {
         var file = 0
         var next = 0L
         var sink: FileSink<S>? = null
+        var digest: MessageDigest? = null
+        var verified = 0
         val saved = mutableListOf<S>()
         @Volatile var lastChunk = System.currentTimeMillis()
     }
@@ -308,13 +312,35 @@ class PeerServer<S>(private val host: PeerHost<S>) : HttpHandler {
                 end(entry, InStatus.FAILED, "Dati non autentici: ricezione interrotta")
                 return HttpResponse.json(400, JSONObject().put("reason", "auth"))
             }
+            var mine: String? = null
             try {
-                val sink = entry.sink ?: host.sink(name, size).also { entry.sink = it }
+                val sink = entry.sink ?: host.sink(name, size).also {
+                    entry.sink = it
+                    entry.digest = MessageDigest.getInstance("SHA-256")
+                }
                 sink.output.write(plain)
+                entry.digest!!.update(plain)
                 entry.received += plain.size
                 entry.next++
                 entry.lastChunk = System.currentTimeMillis()
                 if (last) {
+                    mine = Proto.hex(entry.digest!!.digest())
+                    entry.digest = null
+                    // End-to-end check: the sender's SHA-256 of what it read
+                    // against ours of what we wrote; a mismatch throws the file away.
+                    val claimed = request.query["h"]
+                    if (claimed != null) {
+                        val mac = runCatching { Proto.unb64(request.query["hm"] ?: "") }.getOrNull()
+                        if (!Proto.sameBytes(mac, Proto.verifyMac(entry.key!!, entry.offer.id, f, claimed))) {
+                            end(entry, InStatus.FAILED, "Dati non autentici: ricezione interrotta")
+                            return HttpResponse.json(400, JSONObject().put("reason", "auth"))
+                        }
+                        if (claimed != mine) {
+                            end(entry, InStatus.FAILED, "I dati di «${name.substringAfterLast('/')}» non coincidono con quelli inviati: file scartato")
+                            return HttpResponse.json(422, JSONObject().put("reason", "verify").put("sha256", mine))
+                        }
+                        entry.verified++
+                    }
                     entry.saved += sink.finish(size)
                     entry.sink = null
                     entry.file++
@@ -322,11 +348,13 @@ class PeerServer<S>(private val host: PeerHost<S>) : HttpHandler {
                 }
             } catch (e: Exception) {
                 end(entry, InStatus.FAILED, e.message ?: "Impossibile salvare il file")
-                return HttpResponse.json(500)
+                return HttpResponse.json(500, JSONObject().put("reason", "write"))
             }
             if (entry.file >= files.size) end(entry, InStatus.DONE, null)
             else host.progress(entry.offer.id, entry.received, entry.offer.total)
-            return HttpResponse.json(200, JSONObject().put("ok", true))
+            val reply = JSONObject().put("ok", true)
+            if (mine != null) reply.put("sha256", mine)
+            return HttpResponse.json(200, reply)
         }
     }
 
@@ -348,7 +376,8 @@ class PeerServer<S>(private val host: PeerHost<S>) : HttpHandler {
             }
             entry.key = null
         }
-        host.finished(entry.offer.id, status, if (status == InStatus.DONE) entry.saved.toList() else emptyList(), note)
+        val verified = status == InStatus.DONE && entry.offer.files.isNotEmpty() && entry.verified == entry.offer.files.size
+        host.finished(entry.offer.id, status, if (status == InStatus.DONE) entry.saved.toList() else emptyList(), note, verified)
         if (watchdog.isShutdown) entries.remove(entry.offer.id)
         else runCatching { watchdog.schedule({ entries.remove(entry.offer.id) }, KEEP_FINISHED_S, TimeUnit.SECONDS) }
     }

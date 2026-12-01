@@ -156,7 +156,7 @@ private fun ShareSheet(hub: Hub, uris: List<Uri>, text: String?, onClose: () -> 
                         val label = when (transfer.status) {
                             Status.PREPARING, Status.WAITING -> "In attesa che ${transfer.peer} accetti…"
                             Status.SENDING -> "Invio… ${(transfer.progress * 100).toInt()}%"
-                            Status.DONE -> "Inviato ✓"
+                            Status.DONE -> if (transfer.verified) "Inviato · verificato ✓" else "Inviato ✓"
                             else -> transfer.note ?: "Non riuscito"
                         }
                         Text(label, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 10.dp),

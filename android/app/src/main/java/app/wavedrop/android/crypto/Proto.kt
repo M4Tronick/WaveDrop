@@ -157,6 +157,13 @@ object Proto {
 
     fun qrProof(secret: ByteArray, label: String, a: ByteArray, b: ByteArray) = b64(mac(secret, lv(label, a, b)))
 
+    // ───────────── whole-file check (protocol.js verifyMac / verifiedMac) ─────────────
+    // Each side hashes a file's plaintext (SHA-256, hex); the sender's hash goes
+    // with the file's last chunk, signed with the session key.
+
+    fun verifyMac(key: ByteArray, session: String, file: Int, hexHash: String) = mac(key, lv("wd-verify", session, file.toString(), hexHash))
+    fun verifiedMac(key: ByteArray, session: String, hashes: List<String>) = mac(key, lv("wd-verified", session, *hashes.toTypedArray()))
+
     // ───────────── transfer handshake ─────────────
 
     class Sealed(val ephemeral: KeyPair, val k1: ByteArray, val e: String, val ct: String)

@@ -3,6 +3,7 @@ package app.wavedrop.android.net
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -16,7 +17,7 @@ import kotlin.coroutines.resumeWithException
 private val JSON = "application/json".toMediaType()
 private val BYTES = "application/octet-stream".toMediaType()
 
-class HttpResult(val code: Int, val bytes: ByteArray) {
+class HttpResult(val code: Int, val bytes: ByteArray, val headers: Headers = Headers.headersOf()) {
     val json: JSONObject get() = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrDefault(JSONObject())
 }
 
@@ -30,7 +31,7 @@ suspend fun OkHttpClient.await(request: Request): HttpResult = suspendCancellabl
         }
 
         override fun onResponse(call: Call, response: Response) {
-            val result = response.use { r -> runCatching { HttpResult(r.code, r.body.bytes()) } }
+            val result = response.use { r -> runCatching { HttpResult(r.code, r.body.bytes(), r.headers) } }
             if (!cont.isActive) return
             result.fold({ cont.resume(it) }, { cont.resumeWithException(it) })
         }

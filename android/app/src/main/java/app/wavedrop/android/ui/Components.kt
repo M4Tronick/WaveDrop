@@ -203,7 +203,7 @@ fun TransferCard(t: Transfer, onAccept: () -> Unit, onDecline: () -> Unit, onCan
 private fun statusLine(context: Context, t: Transfer): Pair<String, Color> = when (t.status) {
     Status.SENDING, Status.RECEIVING ->
         "${(t.progress * 100).toInt()}% · ${bytes(context, (t.progress * t.size).toLong())} di ${bytes(context, t.size)}" to Color.Gray
-    Status.DONE -> (t.note ?: if (t.size > 0) bytes(context, t.size) else "Fatto") to Ok
+    Status.DONE -> ((t.note ?: if (t.size > 0) bytes(context, t.size) else "Fatto") + if (t.verified) " · verificato ✓" else "") to Ok
     Status.FAILED, Status.DECLINED -> (t.note ?: "Non riuscito") to Bad
     Status.CANCELLED -> (t.note ?: "Annullato") to Color.Gray
     Status.OFFER -> (if (t.size > 0) bytes(context, t.size) else "Testo") to Color.Gray

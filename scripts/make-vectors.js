@@ -53,6 +53,21 @@ const jsAsk = P.askSeal({ sk: B.sk, pk: B.pk, peerPk: A.pk, request: { name: 'PC
 const jsAnswerOpenedByPhone = P.askOpen({ sk: A.sk, pk: A.pk, peerPk: B.pk, msg: jsAsk.msg });
 const jsAnswer = P.answerSeal({ k1: jsAnswerOpenedByPhone.k1, eA: jsAnswerOpenedByPhone.eA, peerPk: B.pk, answer: { accepted: true, session: 's', token: 't' } });
 
+function verifyVectors() {
+  const key = P.sha256(P.te('wd-test-key'));
+  const hash = hex(P.sha256(P.te('ciao')));
+  const hashes = [hash, hex(P.sha256(P.te('')))];
+  return {
+    key: hex(key),
+    session: 'sessione-1',
+    file: 3,
+    hash,
+    mac: P.b64(P.verifyMac(key, 'sessione-1', 3, hash)),
+    hashes,
+    verifiedMac: P.b64(P.verifiedMac(key, 'sessione-1', hashes)),
+  };
+}
+
 const vectors = {
   phone: { sk: hex(A.sk), pk: hex(A.pk), id: P.deviceId(A.pk), safety: P.safetyCode(A.pk) },
   pc: { sk: hex(B.sk), pk: hex(B.pk), id: P.deviceId(B.pk), safety: P.safetyCode(B.pk) },
@@ -81,6 +96,9 @@ const vectors = {
     okProof: P.qrProof(secret, 'wd-mobile-ok', B.pk, A.pk),
   },
   chunkCount: [[0, 1], [1, 1], [1048576, 1], [1048577, 2], [5 * 1048576, 5]],
+  // Whole-file check: the signed SHA-256 sent with a file's last chunk, and
+  // the list a phone reports after downloading (fixed inputs).
+  verify: verifyVectors(),
   // JS-made messages the native side must be able to open.
   jsAsk: { msg: jsAsk.msg, request: { name: 'PC', platform: 'win32', files: [{ name: 'a.txt', size: 4 }], text: null } },
   jsAnswer: { msg: jsAnswer.msg, askK1: hex(jsAnswerOpenedByPhone.k1), note: 'answer to jsAsk sealed by the phone side; opened by the PC with ephemeral from jsAsk' },

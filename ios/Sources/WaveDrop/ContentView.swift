@@ -385,7 +385,7 @@ struct TransferRow: View {
         let size = ByteCountFormatter.string(fromByteCount: Int64(transfer.size), countStyle: .file)
         switch transfer.status {
         case .sending, .receiving: return ("\(Int(transfer.progress * 100))% di \(size)", .secondary)
-        case .done: return (transfer.note ?? size, .green)
+        case .done: return ((transfer.note ?? size) + (transfer.verified ? " · verificato ✓" : ""), .green)
         case .failed, .declined: return (transfer.note ?? "Non riuscito", .red)
         case .cancelled: return (transfer.note ?? "Annullato", .secondary)
         case .offer: return (transfer.size > 0 ? size : "Testo", .secondary)

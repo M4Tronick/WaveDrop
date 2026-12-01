@@ -106,7 +106,6 @@ async function freeSpace(dir) {
   }
 }
 
-const verifyMac = (key, session, f, hex) => P.mac(key, P.lv('wd-verify', session, String(f), hex));
 
 function reply(res, status, body = {}) {
   if (res.headersSent || res.destroyed) return;
@@ -654,7 +653,7 @@ class TransferService extends EventEmitter {
           try {
             mac = P.unb64(q.get('hm') || '');
           } catch {}
-          if (!P.sameBytes(mac, verifyMac(entry.key, entry.id, f, claimed))) {
+          if (!P.sameBytes(mac, P.verifyMac(entry.key, entry.id, f, claimed))) {
             await this._failIncoming(entry, 'Dati non autentici: trasferimento interrotto');
             return reply(res, 400, { reason: 'auth' });
           }
@@ -1028,7 +1027,7 @@ class TransferService extends EventEmitter {
           const after = await fh.stat();
           if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) throw fail('CHANGED');
           digest = hash.digest('hex');
-          route += `&h=${digest}&hm=${encodeURIComponent(P.b64(verifyMac(key, session, f, digest)))}`;
+          route += `&h=${digest}&hm=${encodeURIComponent(P.b64(P.verifyMac(key, session, f, digest)))}`;
         }
         const sealed = sealChunk(key, session, f, c, last, plain);
         const r = await call(peer, 'POST', route, { body: sealed, signal: t.abort.signal });

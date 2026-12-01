@@ -11,6 +11,10 @@
 //   POST /m/answer      phone accepts/declines an offer (sealed answer)
 //   GET  /m/chunk       phone pulls sealed chunks of an accepted offer
 //   POST /m/cancel      phone aborts a download
+//   POST /m/verified    phone reports the SHA-256 of every file it saved
+//                       (only phones that answered with verify: 1; the last
+//                       chunk of each file carries the PC's hash in the
+//                       x-wd-sha256 and x-wd-sha256-mac headers)
 //   POST /m/home        phone stores its sealed identity (Home Screen box)
 //   POST /m/home/get    a Home Screen app fetches that box back by id
 // Phone → PC transfers use the regular /Ask + /Chunk endpoints.
@@ -26,6 +30,7 @@ const { reply, readJson, sealChunk, codeError } = require('./transfer');
 
 const QR_TTL_MS = 5 * 60_000;
 const OFFER_TTL_MS = 2 * 60_000;
+const VERIFY_WAIT_MS = 30_000; // how long the PC waits for a phone's hashes
 const EVENTS_SKEW_MS = 5 * 60_000;
 const HOME_BOX_MAX = 8 * 1024; // base64 characters
 
@@ -138,6 +143,8 @@ class MobileHub extends EventEmitter {
         return this._chunk(res, url.searchParams);
       case 'POST /m/cancel':
         return this._cancel(req, res);
+      case 'POST /m/verified':
+        return this._verified(req, res);
       case 'POST /m/home':
         return this._homePut(req, res);
       case 'POST /m/home/get':
@@ -350,7 +357,8 @@ class MobileHub extends EventEmitter {
       throw err;
     } finally {
       clearTimeout(offer.timer);
-      if (offer.status === 'waiting' || offer.status === 'sending') offer.status = 'closed';
+      clearTimeout(offer.verifyTimer);
+      if (['waiting', 'sending', 'verifying'].includes(offer.status)) offer.status = 'closed';
       setTimeout(() => this.offers.delete(offer.id), 30_000).unref();
     }
   }
@@ -371,6 +379,7 @@ class MobileHub extends EventEmitter {
       return reply(res, 200, { ok: true });
     }
     offer.key = Buffer.from(opened.key);
+    offer.verify = opened.answer.verify === 1; // the phone will report its hashes
     if (!offer.files.length) {
       offer.status = 'done';
       offer.resolve();
@@ -384,7 +393,7 @@ class MobileHub extends EventEmitter {
 
   async _chunk(res, q) {
     const offer = this.offers.get(q.get('o'));
-    if (!offer || offer.status !== 'sending') return reply(res, 410);
+    if (!offer || !['sending', 'verifying'].includes(offer.status)) return reply(res, 410);
     const f = Number(q.get('f'));
     const c = Number(q.get('c'));
     const file = offer.files[f];
@@ -402,8 +411,20 @@ class MobileHub extends EventEmitter {
     } finally {
       await fh.close();
     }
+    // The file's SHA-256, built as each chunk is served for the first time
+    // (a retried chunk is the same bytes), goes out with its last chunk.
+    if (c === file.next) {
+      file.hash = file.hash || P.sha256Stream();
+      file.hash.update(buf);
+      if (last) file.sha256 = P.hex(file.hash.digest());
+    }
     const sealed = sealChunk(offer.key, offer.id, f, c, last, buf);
-    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': sealed.length, 'cache-control': 'no-store' });
+    const headers = { 'content-type': 'application/octet-stream', 'content-length': sealed.length, 'cache-control': 'no-store' };
+    if (last && file.sha256) {
+      headers['x-wd-sha256'] = file.sha256;
+      headers['x-wd-sha256-mac'] = P.b64(P.verifyMac(offer.key, offer.id, f, file.sha256));
+    }
+    res.writeHead(200, headers);
     res.end(sealed);
 
     if (c === file.next) {
@@ -411,16 +432,52 @@ class MobileHub extends EventEmitter {
       offer.t.sent += len;
       this.service._out(offer.t);
     }
-    if (last && f === offer.files.length - 1 && offer.files.every((x) => x.next >= P.chunkCount(x.size))) {
-      offer.status = 'done';
-      offer.resolve();
+    if (offer.status === 'sending' && offer.files.every((x) => x.next >= P.chunkCount(x.size))) {
+      if (!offer.verify) {
+        offer.status = 'done';
+        return offer.resolve();
+      }
+      // Done once the phone confirms; a phone that never does still counts
+      // as delivered, just not verified.
+      offer.status = 'verifying';
+      offer.verifyTimer = setTimeout(() => {
+        if (offer.status !== 'verifying') return;
+        offer.status = 'done';
+        offer.resolve();
+      }, VERIFY_WAIT_MS);
     }
+  }
+
+  // The phone's SHA-256 of each file it saved, against ours of what we served.
+  async _verified(req, res) {
+    const body = await readJson(req);
+    const offer = this.offers.get(body.offer);
+    if (!offer || !offer.key || !['verifying', 'sending'].includes(offer.status)) return reply(res, 410);
+    const hashes = Array.isArray(body.sha256) ? body.sha256.map(String) : [];
+    let sig;
+    try {
+      sig = P.unb64(String(body.mac || ''));
+    } catch {
+      return reply(res, 401);
+    }
+    if (hashes.length !== offer.files.length || !P.sameBytes(P.verifiedMac(offer.key, offer.id, hashes), sig)) return reply(res, 401);
+    clearTimeout(offer.verifyTimer);
+    const bad = offer.files.findIndex((file, i) => file.sha256 !== hashes[i]);
+    reply(res, 200, { ok: bad < 0 });
+    if (bad >= 0) {
+      offer.status = 'failed';
+      offer.t.detail = offer.files[bad].name;
+      return offer.reject(codeError('VERIFY_MISMATCH'));
+    }
+    offer.t.verifiedFiles = offer.files.length;
+    offer.status = 'done';
+    offer.resolve();
   }
 
   async _cancel(req, res) {
     const body = await readJson(req);
     const offer = this.offers.get(body.offer);
-    if (!offer || !offer.key || !['sending', 'waiting'].includes(offer.status)) return reply(res, 410);
+    if (!offer || !offer.key || !['sending', 'waiting', 'verifying'].includes(offer.status)) return reply(res, 410);
     let sig;
     try {
       sig = P.unb64(body.mac || '');
@@ -436,7 +493,7 @@ class MobileHub extends EventEmitter {
   // PC cancelled a send to a phone.
   cancel(t) {
     for (const offer of this.offers.values()) {
-      if (offer.t !== t || !['waiting', 'sending'].includes(offer.status)) continue;
+      if (offer.t !== t || !['waiting', 'sending', 'verifying'].includes(offer.status)) continue;
       offer.status = 'cancelled';
       this._push(offer.phoneId, 'cancel', { offer: offer.id });
     }

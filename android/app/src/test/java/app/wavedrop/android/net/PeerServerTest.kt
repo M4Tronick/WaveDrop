@@ -50,6 +50,7 @@ class PeerServerTest {
         val offers = CopyOnWriteArrayList<IncomingOffer>()
         val finished = CompletableFuture<Triple<InStatus, List<File>, String?>>()
         var visible = true
+        @Volatile var verified = false
         var onOffer: (IncomingOffer) -> Unit = {}
 
         override fun name() = "Telefono di Anna"
@@ -69,7 +70,8 @@ class PeerServerTest {
             onOffer(offer)
         }
         override fun progress(id: String, received: Long, total: Long) {}
-        override fun finished(id: String, status: InStatus, saved: List<File>, note: String?) {
+        override fun finished(id: String, status: InStatus, saved: List<File>, note: String?, verified: Boolean) {
+            this.verified = verified
             finished.complete(Triple(status, saved, note))
         }
         override fun sink(name: String, size: Long): FileSink<File> {
@@ -188,17 +190,24 @@ class PeerServerTest {
         return code to Session(opened.key, opened.answer.getString("session"), opened.answer.getString("token"))
     }
 
-    private fun upload(s: Session, f: Int, data: ByteArray): Int {
+    /** Sends a file; [hash] (hex SHA-256) goes with the last chunk, signed, as the apps send it. */
+    private fun upload(s: Session, f: Int, data: ByteArray, hash: String? = null): Int {
         val count = Proto.chunkCount(data.size.toLong())
         for (c in 0 until count) {
             val last = c == count - 1
             val from = (c * Proto.CHUNK_SIZE).toInt()
             val part = data.copyOfRange(from, minOf(data.size, from + Proto.CHUNK_SIZE))
-            val code = postBytes("/Chunk?s=${s.session}&f=$f&c=$c&last=${if (last) 1 else 0}", Proto.sealChunk(s.key, s.session, f, c, last, part))
+            var route = "/Chunk?s=${s.session}&f=$f&c=$c&last=${if (last) 1 else 0}"
+            if (last && hash != null) {
+                route += "&h=$hash&hm=" + java.net.URLEncoder.encode(Proto.b64(Proto.verifyMac(s.key, s.session, f, hash)), "UTF-8")
+            }
+            val code = postBytes(route, Proto.sealChunk(s.key, s.session, f, c, last, part))
             if (code != 200) return code
         }
         return 200
     }
+
+    private fun sha256Hex(data: ByteArray) = Proto.hex(java.security.MessageDigest.getInstance("SHA-256").digest(data))
 
     @Test fun receivesFilesOnceAccepted() {
         pairSender()
@@ -217,8 +226,46 @@ class PeerServerTest {
         assertEquals(listOf("foto.jpg", "vuoto.txt"), saved.map { it.name })
         assertArrayEquals(big, saved[0].readBytes())
         assertEquals(0L, saved[1].length())
+        assertFalse("no hash from the sender: not verified", host.verified)
         // Finished: further chunks are refused.
         assertEquals(410, postBytes("/Chunk?s=${s.session}&f=0&c=0&last=0", ByteArray(32)))
+    }
+
+    @Test fun aMatchingHashMarksTheFilesVerified() {
+        pairSender()
+        host.onOffer = { o -> peer.decide(o.id, true) }
+        val data = ByteArray(Proto.CHUNK_SIZE + 999) { (it * 7).toByte() }
+        val (_, s) = ask(listOf("video.mp4" to data.size.toLong()))
+        s as Session
+        assertEquals(200, upload(s, 0, data, sha256Hex(data)))
+        val (status, saved, _) = host.finished.get(5, TimeUnit.SECONDS)
+        assertEquals(InStatus.DONE, status)
+        assertArrayEquals(data, saved.single().readBytes())
+        assertTrue(host.verified)
+    }
+
+    @Test fun aFileThatDoesNotMatchItsHashIsThrownAway() {
+        pairSender()
+        host.onOffer = { o -> peer.decide(o.id, true) }
+        val data = ByteArray(5000) { it.toByte() }
+        val (_, s) = ask(listOf("foto.jpg" to data.size.toLong()))
+        s as Session
+        assertEquals(422, upload(s, 0, data, sha256Hex("altro".toByteArray())))
+        val (status, _, note) = host.finished.get(5, TimeUnit.SECONDS)
+        assertEquals(InStatus.FAILED, status)
+        assertTrue(note!!.contains("non coincidono"))
+        assertFalse(File(dir, "foto.jpg").exists())
+    }
+
+    @Test fun aHashWithAForgedSignatureStopsTheTransfer() {
+        pairSender()
+        host.onOffer = { o -> peer.decide(o.id, true) }
+        val data = ByteArray(10)
+        val (_, s) = ask(listOf("a.bin" to 10L))
+        s as Session
+        val sealed = Proto.sealChunk(s.key, s.session, 0, 0, true, data)
+        assertEquals(400, postBytes("/Chunk?s=${s.session}&f=0&c=0&last=1&h=${sha256Hex(data)}&hm=AAAA", sealed))
+        assertEquals(InStatus.FAILED, host.finished.get(5, TimeUnit.SECONDS).first)
     }
 
     @Test fun textNeedsOnlyTheAnswer() {

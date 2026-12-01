@@ -238,6 +238,16 @@ const chunkCount = (size) => Math.max(1, Math.ceil(size / CHUNK_SIZE));
 
 const qrProof = (secret, label, a, b) => b64(mac(secret, lv(label, a, b)));
 
+// ───────────── whole-file check ─────────────
+// Each side hashes a file's plaintext (SHA-256, hex). The sender's hash goes
+// with the file's last chunk, signed with the session key (verifyMac); a phone
+// that downloaded from the PC reports all its hashes at once (verifiedMac).
+
+const hex = (bytes) => bytesToHex(bytes);
+const sha256Stream = () => sha256.create();
+const verifyMac = (key, session, file, hexHash) => mac(key, lv('wd-verify', session, String(file), hexHash));
+const verifiedMac = (key, session, hexHashes) => mac(key, lv('wd-verified', session, ...hexHashes));
+
 // ───────────── Home Screen box ─────────────
 // A phone's web-app identity, sealed under a key that lives only in the
 // address saved to its Home Screen (after the #, so never sent). The PC keeps
@@ -291,6 +301,10 @@ module.exports = {
   openChunk,
   chunkCount,
   qrProof,
+  hex,
+  sha256Stream,
+  verifyMac,
+  verifiedMac,
   homeBoxId,
   homeSeal,
   homeOpen,

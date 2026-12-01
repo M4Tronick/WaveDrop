@@ -170,6 +170,28 @@ public enum Proto {
         b64(mac(secret, lv(label, a, b)))
     }
 
+    // MARK: whole-file check (protocol.js verifyMac / verifiedMac)
+    // Each side hashes a file's plaintext (SHA-256, hex); the sender's hash goes
+    // with the file's last chunk, signed with the session key.
+
+    /// SHA-256 of a file fed chunk by chunk; `hex()` once at the end.
+    public struct FileHash {
+        private var hasher = SHA256()
+        public init() {}
+        public mutating func update(_ data: Data) { hasher.update(data: data) }
+        public func hex() -> String { Proto.hex(Data(hasher.finalize())) }
+    }
+
+    public static func verifyMac(_ key: Data, session: String, file: Int, hash: String) -> Data {
+        mac(key, lv("wd-verify", session, String(file), hash))
+    }
+
+    public static func verifiedMac(_ key: Data, session: String, hashes: [String]) -> Data {
+        var data = lv("wd-verified", session)
+        for h in hashes { data += lv(h) }
+        return mac(key, data)
+    }
+
     // MARK: transfer handshake
 
     public struct Sealed {

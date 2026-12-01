@@ -66,6 +66,17 @@ class ProtoTest {
         assertEquals(cancel.getString("mac"), Proto.b64(Proto.mac(answer.key, Proto.lv("wd-cancel", cancel.getString("offer")))))
     }
 
+    @Test fun wholeFileCheckMatchesJavaScript() {
+        val w = v.getJSONObject("verify")
+        val key = hex(w.getString("key"))
+        val hash = Proto.hex(java.security.MessageDigest.getInstance("SHA-256").digest("ciao".toByteArray()))
+        assertEquals(w.getString("hash"), hash)
+        assertEquals(w.getString("mac"), Proto.b64(Proto.verifyMac(key, w.getString("session"), w.getInt("file"), hash)))
+        val arr = w.getJSONArray("hashes")
+        val hashes = (0 until arr.length()).map { arr.getString(it) }
+        assertEquals(w.getString("verifiedMac"), Proto.b64(Proto.verifiedMac(key, w.getString("session"), hashes)))
+    }
+
     @Test fun opensMessagesSealedByJavaScript() {
         val ask = v.getJSONObject("jsAsk")
         val msg = ask.getJSONObject("msg")

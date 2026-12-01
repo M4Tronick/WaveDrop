@@ -13,6 +13,7 @@ final class FakeHost: PeerHost, @unchecked Sendable {
     var requests: [String] = []
     var offers: [IncomingOffer] = []
     var finished: (InStatus, [URL], String?)?
+    var verified = false
     var receiving = true
     var decision: Bool?
     weak var core: PeerCore<FakeHost>?
@@ -36,7 +37,10 @@ final class FakeHost: PeerHost, @unchecked Sendable {
         }
     }
     func progress(id: String, received: Int, total: Int) async {}
-    func finished(id: String, status: InStatus, saved: [URL], note: String?) async { finished = (status, saved, note) }
+    func finished(id: String, status: InStatus, saved: [URL], note: String?, verified: Bool) async {
+        finished = (status, saved, note)
+        self.verified = verified
+    }
     func keep(_ part: URL, name: String, size: Int) async throws -> URL {
         let target = dest.appendingPathComponent(name)
         try FileManager.default.moveItem(at: part, to: target)
@@ -81,9 +85,64 @@ final class PeerCoreTests: XCTestCase {
         return (res.status, (try? JSONSerialization.jsonObject(with: res.body) as? [String: Any]) ?? [:])
     }
 
-    private func chunk(_ session: String, _ f: Int, _ c: Int, _ last: Bool, _ body: Data) async -> Int {
-        let req = HTTPRequest(method: "POST", path: "/Chunk", query: ["s": session, "f": "\(f)", "c": "\(c)", "last": last ? "1" : "0"], body: body)
+    private func chunk(_ session: String, _ f: Int, _ c: Int, _ last: Bool, _ body: Data, extra: [String: String] = [:]) async -> Int {
+        var query = ["s": session, "f": "\(f)", "c": "\(c)", "last": last ? "1" : "0"]
+        query.merge(extra) { $1 }
+        let req = HTTPRequest(method: "POST", path: "/Chunk", query: query, body: body)
         return await core.handle(req, clientGone: stillThere)?.status ?? 0
+    }
+
+    private func sha256Hex(_ data: Data) -> String {
+        var h = Proto.FileHash()
+        h.update(data)
+        return h.hex()
+    }
+
+    /// The signed whole-file hash the apps send with a file's last chunk.
+    private func signedHash(_ s: (key: Data, session: String, token: String), file: Int, _ hash: String) -> [String: String] {
+        ["h": hash, "hm": Proto.b64(Proto.verifyMac(s.key, session: s.session, file: file, hash: hash))]
+    }
+
+    func testAMatchingHashMarksTheFileVerified() async throws {
+        pairSender()
+        host.decision = true
+        let data = Data((0..<(Proto.chunkSize + 999)).map { UInt8(truncatingIfNeeded: $0 &* 7) })
+        let (_, asked) = try await ask(files: [("video.mp4", data.count)])
+        let s = try XCTUnwrap(asked)
+        let first = data.subdata(in: 0..<Proto.chunkSize)
+        let rest = data.subdata(in: Proto.chunkSize..<data.count)
+        let a = await chunk(s.session, 0, 0, false, try Proto.sealChunk(s.key, session: s.session, file: 0, index: 0, last: false, first))
+        let b = await chunk(s.session, 0, 1, true, try Proto.sealChunk(s.key, session: s.session, file: 0, index: 1, last: true, rest),
+                            extra: signedHash(s, file: 0, sha256Hex(data)))
+        XCTAssertEqual([a, b], [200, 200])
+        XCTAssertEqual(host.finished?.0, .done)
+        XCTAssertTrue(host.verified)
+    }
+
+    func testAFileThatDoesNotMatchItsHashIsThrownAway() async throws {
+        pairSender()
+        host.decision = true
+        let data = Data(repeating: 9, count: 5000)
+        let (_, asked) = try await ask(files: [("foto.jpg", data.count)])
+        let s = try XCTUnwrap(asked)
+        let status = await chunk(s.session, 0, 0, true, try Proto.sealChunk(s.key, session: s.session, file: 0, index: 0, last: true, data),
+                                 extra: signedHash(s, file: 0, sha256Hex(Data("altro".utf8))))
+        XCTAssertEqual(status, 422)
+        XCTAssertEqual(host.finished?.0, .failed)
+        XCTAssertTrue(host.finished?.2?.contains("non coincidono") ?? false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("foto.jpg").path))
+    }
+
+    func testAHashWithAForgedSignatureStopsTheTransfer() async throws {
+        pairSender()
+        host.decision = true
+        let data = Data(count: 10)
+        let (_, asked) = try await ask(files: [("a.bin", 10)])
+        let s = try XCTUnwrap(asked)
+        let status = await chunk(s.session, 0, 0, true, try Proto.sealChunk(s.key, session: s.session, file: 0, index: 0, last: true, data),
+                                 extra: ["h": sha256Hex(data), "hm": "AAAA"])
+        XCTAssertEqual(status, 400)
+        XCTAssertEqual(host.finished?.0, .failed)
     }
 
     private func pairSender() {
@@ -198,6 +257,7 @@ final class PeerCoreTests: XCTestCase {
         XCTAssertEqual(done.0, .done)
         XCTAssertEqual(done.1.map(\.lastPathComponent), ["foto.jpg", "vuoto.txt"])
         XCTAssertEqual(try Data(contentsOf: done.1[0]), big)
+        XCTAssertFalse(host.verified, "no hash from the sender: not verified")
         let after = await chunk(session.session, 0, 0, false, Data(count: 32))
         XCTAssertEqual(after, 410)
     }

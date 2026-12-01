@@ -575,28 +575,47 @@ async function sendToPc(files, text) {
     }
     const { key, answer } = P.answerOpen({ k1: sealed.k1, sk: state.sk, e: sealed.e, msg: await res.json() });
     let sent = 0;
+    let verified = 0;
     for (let f = 0; f < list.length; f++) {
       const count = P.chunkCount(list[f].size);
+      const hash = P.sha256Stream();
       for (let c = 0; c < count; c++) {
         const last = c === count - 1;
         const slice = list[f].file.slice(c * P.CHUNK_SIZE, Math.min(list[f].size, (c + 1) * P.CHUNK_SIZE));
         const data = new Uint8Array(await slice.arrayBuffer());
+        hash.update(data);
         const body = P.sealChunk(key, answer.session, f, c, last, data);
-        const r = await fetch(`/Chunk?s=${encodeURIComponent(answer.session)}&f=${f}&c=${c}&last=${last ? 1 : 0}`, {
+        let route = `/Chunk?s=${encodeURIComponent(answer.session)}&f=${f}&c=${c}&last=${last ? 1 : 0}`;
+        let digest = null;
+        if (last) {
+          // The whole file's SHA-256, signed: the PC compares it with what it wrote.
+          digest = P.hex(hash.digest());
+          route += `&h=${digest}&hm=${encodeURIComponent(P.b64(P.verifyMac(key, answer.session, f, digest)))}`;
+        }
+        const r = await fetch(route, {
           method: 'POST',
           headers: { 'content-type': 'application/octet-stream' },
           body,
           signal: abort.signal,
         });
         if (r.status === 410) throw new Error('Annullato sul PC.');
+        if (r.status === 422) throw new Error(`I dati arrivati al PC non coincidono con «${basename(list[f].name)}»: il PC li ha scartati. Riprova.`);
+        if (r.status === 507) throw new Error("Sul PC non c'è abbastanza spazio libero.");
         if (!r.ok) throw new Error(`Invio interrotto (errore ${r.status}).`);
+        if (last) {
+          const reply = await r.json().catch(() => ({}));
+          if (typeof reply.sha256 === 'string') {
+            if (reply.sha256 !== digest) throw new Error(`I dati arrivati al PC non coincidono con «${basename(list[f].name)}».`);
+            verified++;
+          }
+        }
         sent += data.length;
         card.progress(total ? sent / total : 1);
         card.meta(`${Math.floor((total ? sent / total : 1) * 100)}% · ${formatBytes(sent)} di ${formatBytes(total)}`);
       }
     }
     card.progress(null);
-    card.meta(text && !list.length ? 'Testo inviato' : `Inviato · ${formatBytes(total)}`, 'ok');
+    card.meta(text && !list.length ? 'Testo inviato' : `Inviato · ${formatBytes(total)}${verified === list.length ? ' · verificato ✓' : ''}`, 'ok');
   } catch (err) {
     card.progress(null);
     card.meta(abort.signal.aborted ? 'Invio annullato' : err.message, abort.signal.aborted ? '' : 'bad');
@@ -630,7 +649,8 @@ function onOffer(ev) {
   let abort = null;
   let key = null;
   const answer = async (accepted) => {
-    const sealed = P.answerSeal({ k1: opened.k1, eA: opened.eA, peerPk: P.unb64(state.desktop.pk), answer: { accepted } });
+    // verify: 1 tells the PC we will report each file's SHA-256 when done.
+    const sealed = P.answerSeal({ k1: opened.k1, eA: opened.eA, peerPk: P.unb64(state.desktop.pk), answer: accepted ? { accepted, verify: 1 } : { accepted } });
     const r = await fetch('/m/answer', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -702,6 +722,17 @@ function showText(card, text) {
   card.buttons(buttons);
 }
 
+// Tells the PC the SHA-256 of what we saved (all files; a short list means
+// one did not match), so it can show the send as verified or failed.
+async function reportHashes(offer, key, files, hashes) {
+  const all = files.map((_, i) => hashes[i] || '');
+  await fetch('/m/verified', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ offer, sha256: all, mac: P.b64(P.verifiedMac(key, offer, all)) }),
+  }).catch(() => {});
+}
+
 async function cancelDownload(offer, key, abort) {
   abort.abort();
   await fetch('/m/cancel', {
@@ -711,13 +742,28 @@ async function cancelDownload(offer, key, abort) {
   }).catch(() => {});
 }
 
+// The PC's SHA-256 of a file, from its last chunk's headers, if signed by it.
+function pcHash(r, key, offer, f) {
+  const h = r.headers.get('x-wd-sha256');
+  const mac = r.headers.get('x-wd-sha256-mac');
+  if (!h || !mac) return null;
+  try {
+    return P.sameBytes(P.unb64(mac), P.verifyMac(key, offer, f, h)) ? h : null;
+  } catch {
+    return null;
+  }
+}
+
 async function download(offer, key, files, total, card, abort) {
   let got = 0;
+  let verified = 0;
   const results = [];
+  const hashes = [];
   card.progress(0);
   for (let f = 0; f < files.length; f++) {
     const count = P.chunkCount(files[f].size);
     const parts = [];
+    const hash = P.sha256Stream();
     for (let c = 0; c < count; c++) {
       const last = c === count - 1;
       const r = await fetch(`/m/chunk?o=${encodeURIComponent(offer)}&f=${f}&c=${c}`, { signal: abort.signal, cache: 'no-store' });
@@ -725,17 +771,29 @@ async function download(offer, key, files, total, card, abort) {
       if (!r.ok) throw new Error(`Download interrotto (errore ${r.status}).`);
       const plain = P.openChunk(key, offer, f, c, last, new Uint8Array(await r.arrayBuffer()));
       parts.push(plain);
+      hash.update(plain);
       got += plain.length;
       card.progress(total ? got / total : 1);
       card.meta(`${Math.floor((total ? got / total : 1) * 100)}% · ${formatBytes(got)} di ${formatBytes(total)}`);
+      if (last) {
+        const mine = P.hex(hash.digest());
+        hashes.push(mine);
+        const theirs = pcHash(r, key, offer, f);
+        if (theirs && theirs !== mine) {
+          await reportHashes(offer, key, files, hashes);
+          throw new Error(`I dati di «${basename(files[f].name)}» non coincidono con quelli inviati dal PC: file scartato.`);
+        }
+        if (theirs) verified++;
+      }
     }
     const name = files[f].name;
     const blob = new Blob(parts, { type: mimeOf(name) });
     results.push({ name, blob, url: URL.createObjectURL(blob) });
   }
+  await reportHashes(offer, key, files, hashes);
   card.progress(null);
   card.buttons([]);
-  card.meta(`Ricevuto · ${formatBytes(total)}`, 'ok');
+  card.meta(`Ricevuto · ${formatBytes(total)}${verified === files.length ? ' · verificato ✓' : ''}`, 'ok');
   card.extra(
     h(
       'div',

@@ -55,7 +55,8 @@ public protocol PeerHost: AnyObject, Sendable {
     func pairRequest(id: String, name: String, platform: String, url: String?) async
     func offer(_ offer: IncomingOffer) async
     func progress(id: String, received: Int, total: Int) async
-    func finished(id: String, status: InStatus, saved: [Saved], note: String?) async
+    /// `verified`: every file matched the sender's SHA-256 (false for senders that send none).
+    func finished(id: String, status: InStatus, saved: [Saved], note: String?, verified: Bool) async
     /// A complete received file at `part` (a temporary file): move it where it belongs.
     func keep(_ part: URL, name: String, size: Int) async throws -> Saved
 }
@@ -78,6 +79,8 @@ public actor PeerCore<Host: PeerHost> {
         var next = 0
         var part: URL?
         var handle: FileHandle?
+        var hash: Proto.FileHash?
+        var verified = 0
         var saved: [Host.Saved] = []
         var lastChunk = Date()
 
@@ -304,6 +307,7 @@ public actor PeerCore<Host: PeerHost> {
             await end(entry, .failed, "Dati non autentici: ricezione interrotta")
             return .json(400, ["reason": "auth"])
         }
+        var mine: String?
         do {
             if entry.handle == nil {
                 try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
@@ -311,14 +315,34 @@ public actor PeerCore<Host: PeerHost> {
                 FileManager.default.createFile(atPath: part.path, contents: nil)
                 entry.part = part
                 entry.handle = try FileHandle(forWritingTo: part)
+                entry.hash = Proto.FileHash()
             }
             try entry.handle?.write(contentsOf: plain)
+            entry.hash?.update(plain)
             entry.received += plain.count
             entry.next += 1
             entry.lastChunk = Date()
             if last, let part = entry.part {
                 try entry.handle?.close()
                 entry.handle = nil
+                let digest = entry.hash?.hex() ?? ""
+                entry.hash = nil
+                mine = digest
+                // End-to-end check: the sender's SHA-256 of what it read against
+                // ours of what we wrote; a file that does not match is thrown away.
+                if let claimed = req.query["h"] {
+                    let mac = (try? Proto.unb64(req.query["hm"] ?? "")) ?? Data()
+                    guard Proto.sameBytes(mac, Proto.verifyMac(key, session: entry.offer.id, file: f, hash: claimed)) else {
+                        await end(entry, .failed, "Dati non autentici: ricezione interrotta")
+                        return .json(400, ["reason": "auth"])
+                    }
+                    guard claimed == digest else {
+                        let short = name.split(separator: "/").last.map(String.init) ?? name
+                        await end(entry, .failed, "I dati di «\(short)» non coincidono con quelli inviati: file scartato")
+                        return .json(422, ["reason": "verify", "sha256": digest])
+                    }
+                    entry.verified += 1
+                }
                 entry.part = nil
                 entry.saved.append(try await host.keep(part, name: name, size: size))
                 entry.file += 1
@@ -326,7 +350,7 @@ public actor PeerCore<Host: PeerHost> {
             }
         } catch {
             await end(entry, .failed, "Impossibile salvare il file")
-            return .json(500)
+            return .json(500, ["reason": "write"])
         }
         if entry.status != .receiving { return .json(410, ["reason": "\(entry.status)"]) }
         if entry.file >= files.count {
@@ -334,6 +358,7 @@ public actor PeerCore<Host: PeerHost> {
         } else {
             await host.progress(id: entry.offer.id, received: entry.received, total: entry.offer.total)
         }
+        if let mine { return .json(200, ["ok": true, "sha256": mine]) }
         return .json(200, ["ok": true])
     }
 
@@ -354,7 +379,8 @@ public actor PeerCore<Host: PeerHost> {
             entry.part = nil
         }
         entry.key = nil
-        await host?.finished(id: entry.offer.id, status: status, saved: status == .done ? entry.saved : [], note: note)
+        let verified = status == .done && !entry.offer.files.isEmpty && entry.verified == entry.offer.files.count
+        await host?.finished(id: entry.offer.id, status: status, saved: status == .done ? entry.saved : [], note: note, verified: verified)
         let id = entry.offer.id
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 60_000_000_000)

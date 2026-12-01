@@ -110,5 +110,17 @@
     "sk": "32f351a258cf0218b277bbc843d40deaf4913adddf8a51e6884b2abbabc0d3bc",
     "pk": "4f5ee813a26577e15738fb87b7c9352853bf1ee83fb275cf5ded9d68b767770e",
     "k1": "89c52a09d5456baed2f3b3f76a2e9fce1d6929dee9b5dedfd91800c1f04a4305"
+  },
+  "verify": {
+    "key": "57d6cd1f1940265f1e1a1bf3e5b633ec8e920fb91fca9a3b93a890992864feb7",
+    "session": "sessione-1",
+    "file": 3,
+    "hash": "b133a0c0e9bee3be20163d2ad31d6248db292aa6dcb1ee087a2aa50e0fc75ae2",
+    "mac": "1UDTEd/eRj/NX6p8thFZ5KEpbqLGb8UvB1VJKqNBif4=",
+    "hashes": [
+      "b133a0c0e9bee3be20163d2ad31d6248db292aa6dcb1ee087a2aa50e0fc75ae2",
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ],
+    "verifiedMac": "tJoFkbXez1Kosr9FAAnPO5wHCiv5Qi0Y1BomX2UTQKU="
   }
 }
