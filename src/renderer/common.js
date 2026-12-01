@@ -90,6 +90,21 @@ function h(tag, props = {}, ...children) {
   return el;
 }
 
+// "86 Mbit/s": transfer speed as people quote network speeds (megabits).
+function speedText(bytesPerSecond) {
+  if (!bytesPerSecond) return '';
+  const mbit = (bytesPerSecond * 8) / 1e6;
+  return `${mbit >= 10 ? Math.round(mbit) : mbit.toLocaleString('it-IT', { maximumFractionDigits: 1 })} Mbit/s`;
+}
+
+// "ancora 1 min 20 s"
+function etaText(seconds) {
+  if (seconds == null || !Number.isFinite(seconds)) return '';
+  if (seconds < 60) return `ancora ${Math.max(1, seconds)} s`;
+  if (seconds < 3600) return `ancora ${Math.floor(seconds / 60)} min${seconds % 60 ? ` ${seconds % 60} s` : ''}`;
+  return `ancora ${Math.floor(seconds / 3600)} h ${Math.floor((seconds % 3600) / 60)} min`;
+}
+
 function latestByPeer(outgoing) {
   const map = new Map();
   for (const t of outgoing) map.set(t.peerId, t); // insertion order = chronological
@@ -102,7 +117,8 @@ function tileState(t, now = Date.now()) {
   if (t.status === 'preparing') return { cls: 'is-waiting', text: 'Preparazione…', tone: 'accent' };
   if (t.status === 'waiting') return { cls: 'is-waiting', text: 'In attesa…', tone: 'accent' };
   if (t.status === 'sending') {
-    return { cls: 'is-sending', text: `Invio… ${Math.floor(t.progress * 100)}%`, tone: 'accent', progress: t.progress };
+    const speed = speedText(t.rate);
+    return { cls: 'is-sending', text: `${Math.floor(t.progress * 100)}%${speed ? ` · ${speed}` : ''}`, tone: 'accent', progress: t.progress };
   }
   if (!t.endedAt || now - t.endedAt > RESULT_VISIBLE_MS) return null;
   switch (t.status) {

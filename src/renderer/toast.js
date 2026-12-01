@@ -110,7 +110,7 @@ function contentFor(v, card) {
       case 'receiving':
         return {
           headline: ['Ricezione da ', who, '…'],
-          meta: `${pct(v.progress)} · ${formatBytes(v.received)} di ${size}`,
+          meta: [pct(v.progress), `${formatBytes(v.received)} di ${size}`, speedText(v.rate), etaText(v.eta)].filter(Boolean).join(' · '),
           progress: v.progress,
           actions: [['Annulla', () => wave.respond(v.id, false)]],
         };
@@ -161,7 +161,7 @@ function contentFor(v, card) {
     case 'sending':
       return {
         headline: ['Invio a ', who, '…'],
-        meta: `${pct(v.progress)} · ${what}`,
+        meta: [pct(v.progress), speedText(v.rate), etaText(v.eta)].filter(Boolean).join(' · ') || what,
         progress: v.progress,
         actions: [['Annulla', () => wave.cancel(v.id)]],
       };

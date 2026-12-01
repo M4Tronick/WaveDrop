@@ -42,6 +42,7 @@ const MAX_ASK_BYTES = 48 * 1024 * 1024; // the file list of up to MAX_FILES file
 const SPACE_MARGIN = 64 * 1024 * 1024; // leave the receiving disk a little room
 const SMALL_FILE = 2 * 1024 * 1024; // up to two chunks: sent several at once
 const PARALLEL_FILES = 8;
+const WINDOW = 4; // chunks of one file in flight at once (receiver side limit)
 const CONNECT_TIMEOUT_MS = 8000; // a LAN device answers in milliseconds; a firewall never
 const THUMBNAIL_TIMEOUT_MS = 4000;
 const MAX_THUMBNAIL_CHARS = 400_000;
@@ -67,6 +68,32 @@ const outgoingVerified = (t) => {
   return sent > 0 && t.verifiedFiles === sent;
 };
 const incomingVerified = (e) => e.files.some((f) => !f.skipped) && e.files.every((f) => f.skipped || f.verified);
+
+// Speed over the last few seconds, in bytes per second, from the running
+// total of bytes moved; and the seconds left at that speed.
+class Meter {
+  constructor(span = 3000) {
+    this.span = span;
+    this.samples = [];
+  }
+
+  add(total, now = Date.now()) {
+    this.samples.push([now, total]);
+    while (this.samples.length > 2 && now - this.samples[1][0] >= this.span) this.samples.shift();
+  }
+
+  rate() {
+    if (this.samples.length < 2) return 0;
+    const [t0, b0] = this.samples[0];
+    const [t1, b1] = this.samples[this.samples.length - 1];
+    return t1 > t0 ? ((b1 - b0) * 1000) / (t1 - t0) : 0;
+  }
+
+  eta(remaining) {
+    const r = this.rate();
+    return r > 0 ? Math.ceil(remaining / r) : null;
+  }
+}
 
 const withTimeout = (promise, ms) => Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), ms).unref())]);
 
@@ -176,34 +203,10 @@ function call(peer, method, route, { json, body, signal, timeout = 0, connectTim
   });
 }
 
-// ChaCha20-Poly1305 chunks: native when the crypto library has it (Node's
-// OpenSSL), otherwise the pure-JS implementation (Electron's BoringSSL lacks
-// it). Both produce exactly the same bytes as P.sealChunk.
-const NATIVE_CHACHA = (() => {
-  try {
-    crypto.createCipheriv('chacha20-poly1305', Buffer.alloc(32), Buffer.alloc(12), { authTagLength: 16 });
-    return true;
-  } catch {
-    return false;
-  }
-})();
-
-function sealChunk(key, session, file, index, last, data) {
-  if (!NATIVE_CHACHA) return Buffer.from(P.sealChunk(key, session, file, index, last, data));
-  const c = crypto.createCipheriv('chacha20-poly1305', key, P.chunkNonce(file, index), { authTagLength: 16 });
-  c.setAAD(P.chunkAad(session, file, index, last), { plaintextLength: data.length });
-  return Buffer.concat([c.update(data), c.final(), c.getAuthTag()]);
-}
-
-function openChunk(key, session, file, index, last, data) {
-  if (data.length < P.TAG_SIZE) throw codeError('AUTH');
-  if (!NATIVE_CHACHA) return Buffer.from(P.openChunk(key, session, file, index, last, data));
-  const body = data.subarray(0, data.length - P.TAG_SIZE);
-  const d = crypto.createDecipheriv('chacha20-poly1305', key, P.chunkNonce(file, index), { authTagLength: 16 });
-  d.setAAD(P.chunkAad(session, file, index, last), { plaintextLength: body.length });
-  d.setAuthTag(data.subarray(data.length - P.TAG_SIZE));
-  return Buffer.concat([d.update(body), d.final()]);
-}
+// ChaCha20-Poly1305 chunks: native where the crypto library has it (Node's
+// OpenSSL), otherwise on a pool of worker threads (Electron's BoringSSL lacks
+// it); see crypto-pool.js. Both produce exactly the bytes of P.sealChunk.
+const { sealChunk, openChunk, sealChunkAsync, openChunkAsync, stopPool } = require('./crypto-pool');
 
 class TransferService extends EventEmitter {
   /**
@@ -274,6 +277,7 @@ class TransferService extends EventEmitter {
     this.mobile?.stop();
     this.server?.close();
     agent.destroy();
+    stopPool();
   }
 
   async _route(req, res) {
@@ -486,7 +490,7 @@ class TransferService extends EventEmitter {
     const text = typeof r.text === 'string' && r.text.trim() ? r.text.slice(0, MAX_TEXT) : null;
     if (!files.length && !text) return reply(res, 400, { error: 'bad request' });
     if (files.length > MAX_FILES) return reply(res, 413, { reason: 'too-many-files' });
-    const list = files.map((f) => ({ name: sanitizeRelPath(f && f.name), size: Number(f && f.size), next: 0, done: false }));
+    const list = files.map((f) => ({ name: sanitizeRelPath(f && f.name), size: Number(f && f.size), next: 0, done: false, pending: new Map() }));
     if (list.some((f) => !Number.isSafeInteger(f.size) || f.size < 0)) return reply(res, 400, { error: 'bad size' });
 
     this.contacts.touch(contact.id, {
@@ -564,7 +568,7 @@ class TransferService extends EventEmitter {
         k1: entry.k1,
         eA: entry.eA,
         peerPk,
-        answer: { accepted: true, session: entry.id, token: entry.token, skip: 1 },
+        answer: { accepted: true, session: entry.id, token: entry.token, skip: 1, window: WINDOW },
       });
       entry.key = Buffer.from(key);
       entry.status = list.length ? 'receiving' : 'done';
@@ -601,6 +605,10 @@ class TransferService extends EventEmitter {
     return dest;
   }
 
+  // Chunks of one file may arrive up to WINDOW at a time (senders that saw
+  // window in our answer keep several in flight). Each request waits until its
+  // chunk is written: they are put back in order, written at their place in the
+  // file and hashed as they go, so the whole-file check needs no second pass.
   async _chunk(req, res, q) {
     const entry = this.incoming.get(q.get('s'));
     if (!entry) return reply(res, 401);
@@ -613,7 +621,7 @@ class TransferService extends EventEmitter {
     const c = Number(q.get('c'));
     const last = q.get('last') === '1';
     const file = entry.files[f];
-    if (!file || file.done || file.busy || c !== file.next) {
+    if (!file || file.done || !Number.isInteger(c) || c < file.next || c >= file.next + WINDOW || file.pending.has(c)) {
       req.resume();
       return reply(res, 409, { reason: 'order' });
     }
@@ -623,76 +631,32 @@ class TransferService extends EventEmitter {
       return reply(res, 400, { reason: 'framing' });
     }
     const expected = last ? file.size - c * P.CHUNK_SIZE : P.CHUNK_SIZE;
+    file.pending.set(c, null); // taken: a copy of this chunk is refused
 
-    file.busy = true;
+    let plain = null;
     try {
       const sealed = await readBody(req, P.CHUNK_SIZE + P.TAG_SIZE);
-      let plain;
-      try {
-        plain = openChunk(entry.key, entry.id, f, c, last, sealed);
-      } catch {
-        plain = null;
-      }
-      if (!plain || plain.length !== expected) {
-        await this._failIncoming(entry, 'Dati non autentici: trasferimento interrotto');
-        return reply(res, 400, { reason: 'auth' });
-      }
-      if (entry.status !== 'receiving') return reply(res, 410, { reason: entry.status });
-      try {
-        if (c === 0) {
-          file.dest = await this._destination(entry, file.name);
-          file.part = `${file.dest}.wavedrop-part`;
-          file.fh = await fsp.open(file.part, 'w');
-          file.hash = crypto.createHash('sha256');
-        }
-        await file.fh.write(plain);
-        file.hash.update(plain);
-      } catch (err) {
-        const space = err.code === 'ENOSPC';
-        await this._failIncoming(entry, space ? 'Spazio su disco esaurito' : `Impossibile salvare «${file.name}» (${err.code || err.message})`);
-        return reply(res, space ? 507 : 500, { reason: space ? 'space' : 'write' });
-      }
-      file.next++;
-      file.got = (file.got || 0) + plain.length;
-      entry.received += plain.length;
       this._touchIdle(entry);
-      if (last) {
-        const written = (await file.fh.stat()).size;
-        await file.fh.close();
-        file.fh = null;
-        file.sha256 = file.hash.digest('hex');
-        if (written !== file.size) {
-          await this._failIncoming(entry, `«${file.name}» non è stato scritto per intero`);
-          return reply(res, 500, { reason: 'write' });
-        }
-        // End-to-end check: the sender's SHA-256 of what it read against ours
-        // of what we wrote. A file that does not match is thrown away.
-        const claimed = q.get('h');
-        if (claimed) {
-          let mac = null;
-          try {
-            mac = P.unb64(q.get('hm') || '');
-          } catch {}
-          if (!P.sameBytes(mac, P.verifyMac(entry.key, entry.id, f, claimed))) {
-            await this._failIncoming(entry, 'Dati non autentici: trasferimento interrotto');
-            return reply(res, 400, { reason: 'auth' });
-          }
-          if (claimed !== file.sha256) {
-            await this._failIncoming(entry, `I dati di «${file.name}» non coincidono con quelli inviati: file scartato`);
-            return reply(res, 422, { reason: 'verify', sha256: file.sha256 });
-          }
-          file.verified = true;
-        }
-        await fsp.rename(file.part, file.dest);
-        this.reserved.delete(file.dest);
-        file.done = true;
-        entry.paths.push(file.dest);
-      }
-    } finally {
-      file.busy = false;
+      plain = await openChunkAsync(entry.key, entry.id, f, c, last, sealed).catch(() => null);
+    } catch (err) {
+      file.pending.delete(c);
+      throw err;
     }
-
-    reply(res, 200, last ? { ok: true, sha256: file.sha256 } : { ok: true });
+    if (!entry.key || entry.status !== 'receiving') {
+      file.pending.delete(c);
+      return reply(res, 410, { reason: entry.status });
+    }
+    if (!plain || plain.length !== expected) {
+      file.pending.delete(c);
+      await this._failIncoming(entry, 'Dati non autentici: trasferimento interrotto');
+      return reply(res, 400, { reason: 'auth' });
+    }
+    const result = await new Promise((resolve) => {
+      file.pending.set(c, { plain, last, h: q.get('h'), hm: q.get('hm'), resolve });
+      this._flush(entry, f, file);
+    });
+    reply(res, result.status, result.body);
+    if (result.status !== 200) return;
     if (entry.files.every((x) => x.done)) {
       entry.status = 'done';
       this._finishIfOver(entry);
@@ -702,12 +666,95 @@ class TransferService extends EventEmitter {
     }
   }
 
+  // Writes the chunks of file f that are next in line; one writer per file.
+  async _flush(entry, f, file) {
+    if (file.flushing) return;
+    file.flushing = true;
+    try {
+      for (;;) {
+        const item = file.pending.get(file.next);
+        if (!item) break; // not arrived, or still being decrypted
+        file.pending.delete(file.next);
+        const result = await this._writeChunk(entry, f, file, file.next, item);
+        item.resolve(result);
+        if (result.status !== 200) {
+          for (const other of file.pending.values()) other?.resolve({ status: 410, body: { reason: entry.status } });
+          file.pending.clear();
+          break;
+        }
+      }
+    } finally {
+      file.flushing = false;
+    }
+  }
+
+  // One chunk, in order: written at its place, hashed; the last one closes,
+  // checks and renames the file. Resolves with the HTTP answer for its request.
+  async _writeChunk(entry, f, file, c, { plain, last, h, hm }) {
+    if (entry.status !== 'receiving') return { status: 410, body: { reason: entry.status } };
+    try {
+      if (!file.fh) {
+        if (!file.dest) {
+          file.dest = await this._destination(entry, file.name);
+          file.part = `${file.dest}.wavedrop-part`;
+        }
+        // A resumed file keeps what it had (see _resume); a new one starts empty.
+        file.fh = await fsp.open(file.part, c > 0 ? 'r+' : 'w');
+        if (!file.hash) file.hash = crypto.createHash('sha256');
+      }
+      await file.fh.write(plain, 0, plain.length, c * P.CHUNK_SIZE);
+      file.hash.update(plain);
+    } catch (err) {
+      const space = err.code === 'ENOSPC';
+      await this._failIncoming(entry, space ? 'Spazio su disco esaurito sul PC che riceve' : `Impossibile salvare «${file.name}» (${err.code || err.message})`);
+      return { status: space ? 507 : 500, body: { reason: space ? 'space' : 'write' } };
+    }
+    file.next = c + 1;
+    file.got = (file.got || 0) + plain.length;
+    entry.received += plain.length;
+    this._touchIdle(entry);
+    if (!last) return { status: 200, body: { ok: true } };
+
+    const written = (await file.fh.stat()).size;
+    await file.fh.close();
+    file.fh = null;
+    file.sha256 = file.hash.digest('hex');
+    file.hash = null;
+    if (written !== file.size) {
+      await this._failIncoming(entry, `«${file.name}» non è stato scritto per intero`);
+      return { status: 500, body: { reason: 'write' } };
+    }
+    // End-to-end check: the sender's SHA-256 of what it read against ours of
+    // what we wrote. A file that does not match is thrown away.
+    if (h) {
+      let mac = null;
+      try {
+        mac = P.unb64(hm || '');
+      } catch {}
+      if (!P.sameBytes(mac, P.verifyMac(entry.key, entry.id, f, h))) {
+        await this._failIncoming(entry, 'Dati non autentici: trasferimento interrotto');
+        return { status: 400, body: { reason: 'auth' } };
+      }
+      if (h !== file.sha256) {
+        await fsp.rm(file.part, { force: true }).catch(() => {});
+        await this._failIncoming(entry, `I dati di «${file.name}» non coincidono con quelli inviati: file scartato`);
+        return { status: 422, body: { reason: 'verify', sha256: file.sha256 } };
+      }
+      file.verified = true;
+    }
+    await fsp.rename(file.part, file.dest);
+    this.reserved.delete(file.dest);
+    file.done = true;
+    entry.paths.push(file.dest);
+    return { status: 200, body: { ok: true, sha256: file.sha256 } };
+  }
+
   // The sender could not read file f (in use, no permission, changed while
   // read): it is left out, the rest goes on. Signed, so only the sender can.
   async _skip(req, res, entry, f, q) {
     req.resume();
     const file = entry.files[f];
-    if (!file || file.done || file.busy) return reply(res, 409, { reason: 'order' });
+    if (!file || file.done || file.pending.size || file.flushing) return reply(res, 409, { reason: 'order' });
     let mac = null;
     try {
       mac = P.unb64(q.get('hm') || '');
@@ -794,6 +841,7 @@ class TransferService extends EventEmitter {
 
   _progress(entry) {
     const now = Date.now();
+    (entry.meter = entry.meter || new Meter()).add(entry.received, now);
     if (now - entry.lastEmit < PROGRESS_MS) return;
     entry.lastEmit = now;
     this.emit('incoming:update', entry);
@@ -831,6 +879,8 @@ class TransferService extends EventEmitter {
       totalSize: e.totalSize,
       received: e.received,
       progress: e.totalSize ? e.received / e.totalSize : e.status === 'done' ? 1 : 0,
+      rate: e.status === 'receiving' && e.meter ? e.meter.rate() : 0,
+      eta: e.status === 'receiving' && e.meter ? e.meter.eta(e.totalSize - e.received) : null,
       thumbnail: e.thumbnail,
       paths: e.paths,
       reveal: e.topDirs.values().next().value || e.paths[0] || null,
@@ -983,6 +1033,7 @@ class TransferService extends EventEmitter {
     }
     t.session = { session: opened.answer.session, token: opened.answer.token };
     t.canSkip = opened.answer.skip === 1; // the receiver takes skip=1 for files we cannot read
+    t.window = Math.min(8, Math.max(1, Number(opened.answer.window) || 1)); // chunks it buffers per file
     if (!files.length) {
       t.status = 'done';
       return;
@@ -1071,7 +1122,11 @@ class TransferService extends EventEmitter {
     }
   }
 
-  async _sendFile(peer, t, key, f, file) {
+  // One file, as sealed chunks. Up to t.window chunks travel at once (the
+  // receiver said how many it buffers; 1 for older versions); they are read
+  // and hashed in order, sealed on the crypto pool. `from` > 0 resumes a file
+  // the receiver already has in part: the first chunks are only hashed.
+  async _sendFile(peer, t, key, f, file, from = 0) {
     const fail = (code) => {
       t.detail = file.name;
       return codeError(code);
@@ -1082,16 +1137,17 @@ class TransferService extends EventEmitter {
     } catch {
       throw fail('UNREADABLE');
     }
+    const inFlight = new Set();
+    let failure = null;
     try {
       const before = await fh.stat();
       if (before.size !== file.size) throw fail('CHANGED');
       const session = t.session.session;
       const hash = crypto.createHash('sha256');
       const count = P.chunkCount(file.size);
-      const buf = Buffer.allocUnsafe(P.CHUNK_SIZE);
-      for (let c = 0; c < count; c++) {
-        const last = c === count - 1;
-        const len = last ? file.size - c * P.CHUNK_SIZE : P.CHUNK_SIZE;
+      const window = Math.max(1, t.window || 1);
+      const read = async (c, len) => {
+        const buf = Buffer.allocUnsafe(len);
         let bytesRead;
         try {
           ({ bytesRead } = await fh.read(buf, 0, len, c * P.CHUNK_SIZE));
@@ -1099,32 +1155,46 @@ class TransferService extends EventEmitter {
           throw fail('UNREADABLE');
         }
         if (bytesRead !== len) throw fail('CHANGED');
-        const plain = buf.subarray(0, len);
+        return buf;
+      };
+      for (let c = 0; c < count && !failure; c++) {
+        const last = c === count - 1;
+        const len = last ? file.size - c * P.CHUNK_SIZE : P.CHUNK_SIZE;
+        const plain = await read(c, len);
         hash.update(plain);
+        if (c < from) continue; // already on the other side
         let route = `/Chunk?s=${encodeURIComponent(session)}&f=${f}&c=${c}&last=${last ? 1 : 0}`;
         let digest = null;
         if (last) {
-          // Changed while we read it? Then what we sent is a mix: stop here.
+          // Changed while we read it? Then what went out is a mix: stop here.
           const after = await fh.stat();
           if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) throw fail('CHANGED');
           digest = hash.digest('hex');
           route += `&h=${digest}&hm=${encodeURIComponent(P.b64(P.verifyMac(key, session, f, digest)))}`;
         }
-        const sealed = sealChunk(key, session, f, c, last, plain);
-        const r = await call(peer, 'POST', route, { body: sealed, signal: t.abort.signal });
-        if (r.status === 410) throw codeError('REMOTE_CANCELLED');
-        if (r.status === 507) throw codeError('NO_SPACE');
-        if (r.status === 422) throw fail('VERIFY_MISMATCH');
-        if (r.status === 500 && r.body.reason === 'write') throw fail('REMOTE_WRITE');
-        if (r.status !== 200) throw codeError(`HTTP_${r.status}`);
-        if (last && typeof r.body.sha256 === 'string') {
-          if (r.body.sha256 !== digest) throw fail('VERIFY_MISMATCH');
-          t.verifiedFiles = (t.verifiedFiles || 0) + 1;
-        }
-        t.sent += len;
-        this._out(t);
+        const job = (async () => {
+          const sealed = await sealChunkAsync(key, session, f, c, last, plain);
+          const r = await call(peer, 'POST', route, { body: sealed, signal: t.abort.signal });
+          if (r.status === 410) throw codeError('REMOTE_CANCELLED');
+          if (r.status === 507) throw codeError('NO_SPACE');
+          if (r.status === 422) throw fail('VERIFY_MISMATCH');
+          if (r.status === 500 && r.body.reason === 'write') throw fail('REMOTE_WRITE');
+          if (r.status !== 200) throw codeError(`HTTP_${r.status}`);
+          if (last && typeof r.body.sha256 === 'string') {
+            if (r.body.sha256 !== digest) throw fail('VERIFY_MISMATCH');
+            t.verifiedFiles = (t.verifiedFiles || 0) + 1;
+          }
+          t.sent += len;
+          this._out(t);
+        })();
+        inFlight.add(job);
+        job.catch((err) => (failure = failure || err)).finally(() => inFlight.delete(job));
+        while (inFlight.size >= window && !failure) await Promise.race(inFlight).catch(() => {});
       }
+      await Promise.allSettled([...inFlight]);
+      if (failure) throw failure;
     } finally {
+      await Promise.allSettled([...inFlight]);
       await fh.close();
     }
   }
@@ -1146,6 +1216,7 @@ class TransferService extends EventEmitter {
 
   _out(t, force = false) {
     const now = Date.now();
+    if (t.status === 'sending') (t.meter = t.meter || new Meter()).add(t.sent, now);
     if (!force && now - t.lastEmit < PROGRESS_MS) return;
     t.lastEmit = now;
     this.emit('outgoing:update', t);
@@ -1166,6 +1237,8 @@ class TransferService extends EventEmitter {
       verified: outgoingVerified(t),
       ...t.summary,
       progress: t.total ? t.sent / t.total : t.status === 'done' ? 1 : 0,
+      rate: t.status === 'sending' && t.meter ? t.meter.rate() : 0,
+      eta: t.status === 'sending' && t.meter ? t.meter.eta(t.total - t.sent) : null,
       endedAt: t.endedAt || null,
     };
   }

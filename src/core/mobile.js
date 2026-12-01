@@ -26,7 +26,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const P = require('../shared/protocol');
-const { reply, readJson, sealChunk, codeError } = require('./transfer');
+const { reply, readJson, codeError } = require('./transfer');
+const { sealChunkAsync } = require('./crypto-pool');
 
 const QR_TTL_MS = 5 * 60_000;
 const OFFER_TTL_MS = 2 * 60_000;
@@ -418,7 +419,7 @@ class MobileHub extends EventEmitter {
       file.hash.update(buf);
       if (last) file.sha256 = P.hex(file.hash.digest());
     }
-    const sealed = sealChunk(offer.key, offer.id, f, c, last, buf);
+    const sealed = await sealChunkAsync(offer.key, offer.id, f, c, last, buf);
     const headers = { 'content-type': 'application/octet-stream', 'content-length': sealed.length, 'cache-control': 'no-store' };
     if (last && file.sha256) {
       headers['x-wd-sha256'] = file.sha256;
