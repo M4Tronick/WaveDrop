@@ -135,8 +135,9 @@ AirDrop usa Bluetooth LE per farsi trovare, una rete Wi-Fi diretta tra dispositi
   - i file piccoli partono a gruppi di 8, quelli grandi uno alla volta.
 - **Cartelle:**
   - fino a 100.000 file per invio; le versioni precedenti alla 1.1.1 ne ricevono al massimo 10.000;
-  - collegamenti e giunzioni dentro una cartella non vengono seguiti (Windows ne tiene alcuni in Documenti, come «Immagini», che non si possono leggere). I file che non si possono aprire, perché in uso o senza permessi, vengono saltati e contati nella notifica invece di bloccare tutto;
-  - un file modificato mentre parte interrompe l'invio con il suo nome;
+  - collegamenti e giunzioni dentro una cartella non vengono seguiti (Windows ne tiene alcuni in Documenti, come «Immagini», che non si possono leggere). I file che non si possono aprire, perché in uso o senza permessi, vengono saltati durante l'invio e contati nella notifica invece di bloccare tutto (`skip=1`, firmato; chi riceve con una versione precedente alla 1.1.2 si ferma invece con il nome del file);
+  - un file modificato mentre parte viene saltato allo stesso modo;
+  - se l'altro dispositivo non accetta nemmeno la connessione entro 8 secondi (firewall, PC spento, rete diversa), WaveDrop lo dice subito invece di restare in attesa;
   - prima di accettare, chi riceve controlla di avere abbastanza spazio libero.
 - **Solo contatti:** gli annunci contengono solo un numero casuale e un'etichetta per ciascun contatto. Chi non è un contatto non vede né nome né chiave e non può collegare due annunci tra loro.
 - **Telefono** (`src/core/mobile.js`, `src/web/`): app web servita dal PC, che usa la stessa crittografia in JavaScript.

@@ -136,3 +136,40 @@ test('senders that do not send a hash (older versions, phones) still work', asyn
   assert.equal(entry.status, 'done');
   assert.equal(b.service.viewIncoming(entry).verified, false);
 });
+
+test('a device that never accepts the connection is reported quickly, not waited on', async () => {
+  // 10.255.255.1 is not on this network: the connection attempt goes unanswered,
+  // like a PC whose firewall drops WaveDrop.
+  const t0 = Date.now();
+  await assert.rejects(call({ address: '10.255.255.1', port: 47480 }, 'GET', '/Hello', { connectTimeout: 800 }), (err) =>
+    ['UNREACHABLE', 'EHOSTUNREACH', 'ENETUNREACH'].includes(err.code),
+  );
+  assert.ok(Date.now() - t0 < 5000);
+});
+
+test('a file that cannot be read during the send is skipped, the rest arrives verified', async () => {
+  const { a, b, peerOf, root } = env;
+  const dir = path.join(root, 'src6', 'Con file bloccato');
+  tree(dir, { 'ok.txt': 'si legge', 'bloccato.pst': Buffer.alloc(3000, 1), 'altro.txt': 'anche questo' });
+  const locked = path.join(dir, 'bloccato.pst');
+  const open = fs.promises.open;
+  fs.promises.open = async (p, ...rest) => {
+    if (path.resolve(String(p)) === path.resolve(locked)) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+    return open(p, ...rest);
+  };
+  try {
+    b.finished.length = 0;
+    const { out, received } = await sendAndWait(a, b, peerOf(b), { paths: [dir] });
+    assert.equal(out.status, 'done', out.reason);
+    assert.equal(out.skipped, 1);
+    assert.deepEqual(out.skippedNames, ['Con file bloccato/bloccato.pst']);
+    assert.equal(out.verified, true);
+    assert.equal(received.status, 'done');
+    assert.equal(received.skipped, 1);
+    assert.equal(received.verified, true);
+    const got = path.join(b.saveDir, 'Con file bloccato');
+    assert.deepEqual(fs.readdirSync(got).sort(), ['altro.txt', 'ok.txt']);
+  } finally {
+    fs.promises.open = open;
+  }
+});

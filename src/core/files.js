@@ -59,10 +59,11 @@ function limiter(n) {
 // in Documents, like "Immagini" → Pictures, that cannot even be listed, and a
 // link to a parent folder would repeat it 32 times). A link dropped directly
 // is followed: that is what the user picked.
-async function collectFiles(inputs, { checkReadable = true } = {}) {
+async function collectFiles(inputs, { checkReadable = false, onProgress = null } = {}) {
   const run = limiter(SCAN_PARALLEL);
   const skipped = [];
   let count = 0;
+  let progressTick = 0;
   const skip = (rel, err) => skipped.push({ name: rel, reason: (err && err.code) || 'UNREADABLE' });
 
   async function walk(abs, rel, depth, picked) {
@@ -89,14 +90,16 @@ async function collectFiles(inputs, { checkReadable = true } = {}) {
     }
     if (!st.isFile()) return [];
     if (checkReadable) {
-      // Opening now catches files locked by another program or without
-      // permission, which would otherwise break the transfer halfway.
+      // Opening every file up front catches locked ones early, but an
+      // antivirus scans each file as it is opened, which can take minutes on
+      // big folders; the transfer skips unreadable files as it goes instead.
       try {
         await run(async () => (await fsp.open(abs, 'r')).close());
       } catch (err) {
         return skip(rel, err), [];
       }
     }
+    if (onProgress && ++progressTick % 500 === 0) onProgress(count + 1);
     if (++count > MAX_FILES) {
       const err = new Error(`Troppi file (massimo ${MAX_FILES.toLocaleString('it-IT')})`);
       err.code = 'TOO_MANY_FILES';

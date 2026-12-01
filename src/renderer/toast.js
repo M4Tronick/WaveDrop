@@ -145,6 +145,12 @@ function contentFor(v, card) {
   const who = b(v.peerName);
   switch (v.status) {
     case 'preparing':
+      return {
+        headline: ['Preparazione dell\'invio a ', who, '…'],
+        meta: v.found ? `Raccolta dei file… ${v.found.toLocaleString('it-IT')} trovati` : 'Raccolta dei file da inviare',
+        progress: null,
+        actions: [['Annulla', () => wave.cancel(v.id)]],
+      };
     case 'waiting':
       return {
         headline: ['In attesa che ', who, ' accetti…'],

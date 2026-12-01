@@ -99,7 +99,8 @@ function latestByPeer(outgoing) {
 function tileState(t, now = Date.now()) {
   if (!t) return null;
   if (t.status === 'pairing') return { cls: 'is-waiting', text: 'Abbinamento…', tone: 'accent' };
-  if (t.status === 'preparing' || t.status === 'waiting') return { cls: 'is-waiting', text: 'In attesa…', tone: 'accent' };
+  if (t.status === 'preparing') return { cls: 'is-waiting', text: 'Preparazione…', tone: 'accent' };
+  if (t.status === 'waiting') return { cls: 'is-waiting', text: 'In attesa…', tone: 'accent' };
   if (t.status === 'sending') {
     return { cls: 'is-sending', text: `Invio… ${Math.floor(t.progress * 100)}%`, tone: 'accent', progress: t.progress };
   }
@@ -139,12 +140,13 @@ const FAILURE_LABEL = {
   CHANGED: 'File modificato',
   VERIFY_MISMATCH: 'Dati non coincidenti',
   NOTHING: 'Niente da inviare',
+  UNREACHABLE: 'Non raggiungibile',
   ECONNRESET: 'Connessione persa',
   EPIPE: 'Connessione persa',
   ECONNREFUSED: 'Non raggiungibile',
   EHOSTUNREACH: 'Non raggiungibile',
   ENETUNREACH: 'Non raggiungibile',
-  ETIMEDOUT: 'Nessuna risposta',
+  ETIMEDOUT: 'Non raggiungibile',
 };
 
 // What went wrong, in a sentence, for the toast; «name» is the file involved.
@@ -157,6 +159,8 @@ const FAILURE_HINT = {
   VERIFY_MISMATCH: (d) => `I dati arrivati${d ? ` di «${d}»` : ''} non coincidono con quelli inviati: il file è stato scartato. Riprova.`,
   ECONNRESET: () => 'La connessione si è interrotta: controlla che entrambi siano sulla stessa rete e riprova.',
   ECONNREFUSED: () => 'Il dispositivo non risponde: WaveDrop è aperto?',
+  UNREACHABLE: () => "Il dispositivo non risponde in rete. Sull'altro PC, se compare l'avviso di Windows Firewall per WaveDrop, scegli «Consenti» (reti private); poi controlla che siate sulla stessa rete.",
+  ETIMEDOUT: () => "Il dispositivo non risponde in rete. Sull'altro PC, se compare l'avviso di Windows Firewall per WaveDrop, scegli «Consenti» (reti private); poi controlla che siate sulla stessa rete.",
 };
 
 function failureHint(reason, detail) {

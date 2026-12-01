@@ -14,6 +14,8 @@
 //                        key); the receiver compares it with what it wrote and
 //                        answers with its own sha256. Receivers that do not know
 //                        h ignore it, so older versions and phones still work.
+//                        A file the sender cannot read goes as skip=1 (signed
+//                        with hm); only receivers whose answer said skip: 1.
 //   POST /Cancel         sender aborts
 //   /m/…                 phone web app and its API (see mobile.js)
 //
@@ -40,6 +42,8 @@ const MAX_ASK_BYTES = 48 * 1024 * 1024; // the file list of up to MAX_FILES file
 const SPACE_MARGIN = 64 * 1024 * 1024; // leave the receiving disk a little room
 const SMALL_FILE = 2 * 1024 * 1024; // up to two chunks: sent several at once
 const PARALLEL_FILES = 8;
+const CONNECT_TIMEOUT_MS = 8000; // a LAN device answers in milliseconds; a firewall never
+const THUMBNAIL_TIMEOUT_MS = 4000;
 const MAX_THUMBNAIL_CHARS = 400_000;
 const MAX_TEXT = 100_000;
 const PROGRESS_MS = 120;
@@ -58,8 +62,13 @@ function codeError(code, message = code) {
 
 // Every file confirmed by the other side's SHA-256 (false when the receiver
 // is a version or a phone that does not check).
-const outgoingVerified = (t) => !!t.fileCount && t.verifiedFiles === t.fileCount;
-const incomingVerified = (e) => e.files.length > 0 && e.files.every((f) => f.verified);
+const outgoingVerified = (t) => {
+  const sent = (t.fileCount || 0) - (t.skippedLate || 0);
+  return sent > 0 && t.verifiedFiles === sent;
+};
+const incomingVerified = (e) => e.files.some((f) => !f.skipped) && e.files.every((f) => f.skipped || f.verified);
+
+const withTimeout = (promise, ms) => Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), ms).unref())]);
 
 // What the UI calls the payload: the top-level items the user picked.
 function describe(files, text) {
@@ -119,7 +128,10 @@ function reply(res, status, body = {}) {
 }
 
 // Small HTTP client: JSON in, JSON (or {}) out.
-function call(peer, method, route, { json, body, signal, timeout = 0 } = {}) {
+// connectTimeout: give up if the device does not even accept the connection
+// (a firewall that drops it, a sleeping PC, a wrong address); timeout limits
+// the whole exchange and defaults to none, since /Ask waits for a person.
+function call(peer, method, route, { json, body, signal, timeout = 0, connectTimeout = CONNECT_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
     const data = json !== undefined ? Buffer.from(JSON.stringify(json)) : body;
     const req = http.request(
@@ -153,6 +165,12 @@ function call(peer, method, route, { json, body, signal, timeout = 0 } = {}) {
       },
     );
     req.on('timeout', () => req.destroy(codeError('TIMEOUT')));
+    req.on('socket', (socket) => {
+      if (!socket.connecting) return; // a kept-alive connection
+      const timer = setTimeout(() => req.destroy(codeError('UNREACHABLE')), connectTimeout);
+      socket.once('connect', () => clearTimeout(timer));
+      socket.once('close', () => clearTimeout(timer));
+    });
     req.on('error', reject);
     req.end(data);
   });
@@ -546,7 +564,7 @@ class TransferService extends EventEmitter {
         k1: entry.k1,
         eA: entry.eA,
         peerPk,
-        answer: { accepted: true, session: entry.id, token: entry.token },
+        answer: { accepted: true, session: entry.id, token: entry.token, skip: 1 },
       });
       entry.key = Buffer.from(key);
       entry.status = list.length ? 'receiving' : 'done';
@@ -591,6 +609,7 @@ class TransferService extends EventEmitter {
       return reply(res, 410, { reason: entry.status });
     }
     const f = Number(q.get('f'));
+    if (q.get('skip') === '1') return this._skip(req, res, entry, f, q);
     const c = Number(q.get('c'));
     const last = q.get('last') === '1';
     const file = entry.files[f];
@@ -634,6 +653,7 @@ class TransferService extends EventEmitter {
         return reply(res, space ? 507 : 500, { reason: space ? 'space' : 'write' });
       }
       file.next++;
+      file.got = (file.got || 0) + plain.length;
       entry.received += plain.length;
       this._touchIdle(entry);
       if (last) {
@@ -673,6 +693,38 @@ class TransferService extends EventEmitter {
     }
 
     reply(res, 200, last ? { ok: true, sha256: file.sha256 } : { ok: true });
+    if (entry.files.every((x) => x.done)) {
+      entry.status = 'done';
+      this._finishIfOver(entry);
+      this.emit('incoming:update', entry);
+    } else {
+      this._progress(entry);
+    }
+  }
+
+  // The sender could not read file f (in use, no permission, changed while
+  // read): it is left out, the rest goes on. Signed, so only the sender can.
+  async _skip(req, res, entry, f, q) {
+    req.resume();
+    const file = entry.files[f];
+    if (!file || file.done || file.busy) return reply(res, 409, { reason: 'order' });
+    let mac = null;
+    try {
+      mac = P.unb64(q.get('hm') || '');
+    } catch {}
+    if (!P.sameBytes(mac, P.mac(entry.key, P.lv('wd-skip', entry.id, String(f))))) {
+      await this._failIncoming(entry, 'Dati non autentici: trasferimento interrotto');
+      return reply(res, 400, { reason: 'auth' });
+    }
+    if (file.fh) await file.fh.close().catch(() => {});
+    file.fh = null;
+    if (file.part) await fsp.rm(file.part, { force: true }).catch(() => {});
+    if (file.dest) this.reserved.delete(file.dest);
+    file.done = true;
+    file.skipped = true;
+    entry.received += file.size - (file.got || 0); // so the progress still reaches the end
+    this._touchIdle(entry);
+    reply(res, 200, { ok: true });
     if (entry.files.every((x) => x.done)) {
       entry.status = 'done';
       this._finishIfOver(entry);
@@ -762,6 +814,7 @@ class TransferService extends EventEmitter {
       size: entry.totalSize,
       status: entry.status,
       verified: entry.status === 'done' && incomingVerified(entry),
+      skipped: entry.files.filter((x) => x.skipped).length,
       text: entry.text ? entry.text.slice(0, 500) : null,
       reveal: this.viewIncoming(entry).reveal,
     });
@@ -784,6 +837,7 @@ class TransferService extends EventEmitter {
       auto: e.auto,
       error: e.error || null,
       verified: incomingVerified(e),
+      skipped: e.files.filter((x) => x.skipped).length,
     };
   }
 
@@ -821,14 +875,18 @@ class TransferService extends EventEmitter {
         t.status = 'done';
         return t.id;
       }
-      const { files, skipped } = paths.length ? await collectFiles(paths) : { files: [], skipped: [] };
+      const onProgress = (n) => {
+        t.found = n;
+        this._out(t);
+      };
+      const { files, skipped } = paths.length ? await collectFiles(paths, { onProgress }) : { files: [], skipped: [] };
       t.skipped = skipped;
       t.fileCount = files.length;
       if (!files.length) t.detail = skipped.length ? skipped[0].name : null;
       if (!files.length && !text) throw codeError(skipped.length ? 'UNREADABLE' : 'NOTHING', 'Nessun file da inviare');
       t.total = files.reduce((n, f) => n + f.size, 0);
       t.summary = describe(files, text);
-      const thumbnail = files.length ? await this.thumbnail(files[0].abs).catch(() => null) : null;
+      const thumbnail = files.length ? await withTimeout(this.thumbnail(files[0].abs).catch(() => null), THUMBNAIL_TIMEOUT_MS) : null;
       if (t.abort.signal.aborted) throw codeError('ABORTED');
 
       if (t.transport === 'mobile') {
@@ -924,6 +982,7 @@ class TransferService extends EventEmitter {
       return;
     }
     t.session = { session: opened.answer.session, token: opened.answer.token };
+    t.canSkip = opened.answer.skip === 1; // the receiver takes skip=1 for files we cannot read
     if (!files.length) {
       t.status = 'done';
       return;
@@ -979,7 +1038,7 @@ class TransferService extends EventEmitter {
       while (!failure && next < small.length) {
         const f = small[next++];
         try {
-          await this._sendFile(peer, t, key, f, files[f]);
+          await this._sendOrSkip(peer, t, key, f, files[f]);
         } catch (err) {
           failure = failure || err;
         }
@@ -987,7 +1046,29 @@ class TransferService extends EventEmitter {
     };
     await Promise.all(Array.from({ length: Math.min(PARALLEL_FILES, small.length) }, worker));
     if (failure) throw failure;
-    for (const f of big) await this._sendFile(peer, t, key, f, files[f]);
+    for (const f of big) await this._sendOrSkip(peer, t, key, f, files[f]);
+  }
+
+  // A file that turns out unreadable (in use, no permission) or changes while
+  // it is read is left out when the receiver allows it, instead of stopping
+  // everything; older receivers still stop, with the file's name.
+  async _sendOrSkip(peer, t, key, f, file) {
+    const before = t.sent;
+    try {
+      await this._sendFile(peer, t, key, f, file);
+    } catch (err) {
+      if (!t.canSkip || !['UNREADABLE', 'CHANGED'].includes(err.code) || t.abort.signal.aborted) throw err;
+      const { session } = t.session;
+      const hm = encodeURIComponent(P.b64(P.mac(key, P.lv('wd-skip', session, String(f)))));
+      const r = await call(peer, 'POST', `/Chunk?s=${encodeURIComponent(session)}&f=${f}&skip=1&hm=${hm}`, { body: Buffer.alloc(0), signal: t.abort.signal });
+      if (r.status === 410) throw codeError('REMOTE_CANCELLED');
+      if (r.status !== 200) throw err;
+      t.skipped = t.skipped || [];
+      t.skipped.push({ name: file.name, reason: err.code });
+      t.skippedLate = (t.skippedLate || 0) + 1;
+      t.sent = before + file.size; // keep the progress honest
+      this._out(t);
+    }
   }
 
   async _sendFile(peer, t, key, f, file) {
@@ -1079,6 +1160,7 @@ class TransferService extends EventEmitter {
       reason: t.reason || null,
       pairError: t.pairError || null,
       detail: t.detail || null,
+      found: t.found || 0,
       skipped: t.skipped ? t.skipped.length : 0,
       skippedNames: t.skipped ? t.skipped.slice(0, 3).map((x) => x.name) : [],
       verified: outgoingVerified(t),

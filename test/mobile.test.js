@@ -42,7 +42,14 @@ async function pcWithPhone() {
 
 const base = (env) => `http://127.0.0.1:${env.service.port}`;
 
-// Opens the phone's event stream and resolves with the first 'offer' event.
+// Opens the phone's event stream; resolves once the PC counts the phone as
+// connected, with `offer` resolving to the first 'offer' event.
+async function connectPhone(env) {
+  const offer = nextOffer(env);
+  for (let i = 0; i < 100 && !env.hub.sessions.has(env.phoneId); i++) await new Promise((r) => setTimeout(r, 20));
+  return { offer };
+}
+
 function nextOffer(env) {
   const t = Date.now();
   const link = P.pairKey(env.phone.sk, env.phone.pk, env.identity.pk, 'link');
@@ -101,7 +108,7 @@ test('PC → phone: each file carries the PC hash, and the phone confirms it', a
   const file = path.join(env.dir, 'video.bin');
   fs.writeFileSync(file, data);
   fs.writeFileSync(path.join(env.dir, 'nota.txt'), 'ciao');
-  const pending = nextOffer(env);
+  const { offer: pending } = await connectPhone(env);
   const sending = env.service.send({ id: env.phoneId, name: 'Telefono', transport: 'mobile' }, { paths: [file, path.join(env.dir, 'nota.txt')] });
   const { event, close } = await pending;
   const { mine, theirs, report } = await phoneDownload(env, event);
@@ -120,7 +127,7 @@ test('PC → phone: a phone that saved different data makes the send fail', asyn
   const env = await pcWithPhone();
   const file = path.join(env.dir, 'foto.jpg');
   fs.writeFileSync(file, crypto.randomBytes(5000));
-  const pending = nextOffer(env);
+  const { offer: pending } = await connectPhone(env);
   const sending = env.service.send({ id: env.phoneId, name: 'Telefono', transport: 'mobile' }, { paths: [file] });
   const { event, close } = await pending;
   const { report } = await phoneDownload(env, event, { tamper: true });
@@ -137,7 +144,7 @@ test('PC → phone: older phones (no verify in the answer) finish at once, unver
   const env = await pcWithPhone();
   const file = path.join(env.dir, 'doc.pdf');
   fs.writeFileSync(file, crypto.randomBytes(1000));
-  const pending = nextOffer(env);
+  const { offer: pending } = await connectPhone(env);
   const sending = env.service.send({ id: env.phoneId, name: 'Telefono', transport: 'mobile' }, { paths: [file] });
   const { event, close } = await pending;
   await phoneDownload(env, event, { verify: false });
