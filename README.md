@@ -87,7 +87,19 @@ Come con il PC, tutto è cifrato end-to-end e il QR garantisce che le chiavi sia
 - **A più persone insieme.** Trascina i file nella finestra, poi tocca un dispositivo dopo l'altro: ognuno riceve gli stessi file. **Invia a tutti** li manda a tutti quelli in vista.
 - **Selezioni grandi a parti.** Oltre 2.000 file o 4 GB, l'invio viene diviso in parti che partono una dopo l'altra. Chi riceve accetta una volta sola, e i file finiscono nella stessa cartella.
 - **Pausa e ripresa.** Durante un invio a un PC, **Pausa** lo ferma senza perdere niente. Lo stesso succede se cade la connessione, se esci di casa con il portatile o se uno dei due PC si spegne, anche all'improvviso. Quando l'altro dispositivo torna in rete compare *«X è di nuovo raggiungibile: riprendere?»*. **Riprendi** chiede all'altro PC cosa ha già e manda solo il resto: i file completi non ripartono, quelli a metà ripartono dal punto esatto. Lo SHA-256 finale copre lo stesso il file intero. Se premi Riprendi mentre l'altro PC non c'è, l'invio riparte da solo appena torna. **Annulla** invece ferma tutto e chi riceve butta via i pezzi. I pezzi in attesa di ripresa si tengono 7 giorni.
-- **Velocità.** Le notifiche di invio e ricezione mostrano la velocità in Mbit/s e il tempo rimanente.
+- **Velocità.** Le notifiche di invio e ricezione mostrano la velocità in Mbit/s e il tempo rimanente. In Impostazioni → Generale → *Invio parallelo* scegli quanto viaggia insieme verso un PC:
+
+  | Livello | Pezzi per file | File grandi insieme | Adatto a |
+  |---|---|---|---|
+  | Ridotto | 2 | 1 | reti lente, dischi meccanici |
+  | Automatico | 8 | 2 | quasi sempre |
+  | Massimo | 16 | 4 | reti cablate veloci con SSD |
+
+  Tutti i livelli inviano anche più file piccoli insieme.
+- **Notifiche.**
+  - Una sola notifica per dispositivo, aggiornata sul posto: mostra l'invio in corso, i successivi in coda (*+2 in coda*) e le parti, senza schede che entrano ed escono.
+  - **Nascondi** la toglie di mezzo finché il trasferimento non finisce. Con *Durante i trasferimenti → Solo inizio e fine* lo fa sempre, e l'avanzamento resta nell'isola in alto.
+  - In *Notifiche → Posizione sullo schermo* scegli l'angolo dello schermo.
 - **Perché no.** Ogni errore dice cosa è successo e con quale file. La notifica e la *Cronologia* (Perché?) elencano i file non inviati, con il motivo: in uso, senza permessi, collegamento di sistema, modificato durante l'invio.
 
 ### Aggiornamenti

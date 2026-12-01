@@ -80,7 +80,8 @@ test('a big selection goes in parts: accepted once, into the same folder', async
 
 test('a paused send resumes where it stopped: only the missing part travels', async () => {
   const env = await pairedNodes();
-  const file = bigFile(path.join(env.root, 'src'), 'video.mp4', 24);
+  // Big enough that the pause lands mid-way even at full speed (progress is reported every 120 ms).
+  const file = bigFile(path.join(env.root, 'src'), 'video.mp4', 96);
   const pausing = pauseAfter(env.a.service, 8 * 1024 * 1024);
   const first = env.a.service.send(env.peerOf(env.b), { paths: [file] });
   const id = await pausing;
@@ -101,7 +102,7 @@ test('a paused send resumes where it stopped: only the missing part travels', as
   await env.a.service.resume(id, env.peerOf(env.b));
   assert.equal(t.status, 'done', t.reason);
   assert.equal(env.a.service.viewOutgoing(t).verified, true);
-  assert.equal(chunks, 24 - kept.next, 'the chunks it already had were not sent again');
+  assert.equal(chunks, 96 - kept.next, 'the chunks it already had were not sent again');
   assert.ok(await until(() => env.b.finished.some((h) => h.status === 'done')));
   assert.equal(sha(fs.readFileSync(path.join(env.b.saveDir, 'video.mp4'))), sha(fs.readFileSync(file)));
   assert.equal(env.b.service.resumeIn.size, 0);
@@ -113,8 +114,8 @@ test('closing both apps mid-way: after a restart the send continues from there',
   const stores = { a: { jobs: memoryStore(), resume: memoryStore() }, b: { jobs: memoryStore(), resume: memoryStore() } };
   const env = await pairedNodes(root, { a: { stores: stores.a }, b: { stores: stores.b } });
   const dir = path.join(root, 'src', 'Viaggio');
-  bigFile(dir, 'a.mov', 12);
-  bigFile(dir, 'b.mov', 3);
+  bigFile(dir, 'a.mov', 80);
+  bigFile(dir, 'b.mov', 24);
   const pausing = new Promise((resolve) => {
     env.a.service.on('outgoing:update', (t) => t.status === 'sending' && t.sent >= 5 * 1024 * 1024 && resolve());
   });
@@ -146,7 +147,7 @@ test('closing both apps mid-way: after a restart the send continues from there',
 
 test('stopping for good (not a pause) throws away what the receiver had', async () => {
   const env = await pairedNodes();
-  const file = bigFile(path.join(env.root, 'src'), 'grande.iso', 16);
+  const file = bigFile(path.join(env.root, 'src'), 'grande.iso', 96);
   const stopping = new Promise((resolve) => {
     const on = (t) => {
       if (t.status === 'sending' && t.sent >= 4 * 1024 * 1024) {

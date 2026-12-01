@@ -135,6 +135,36 @@
           </select>
         </label>
       </div>
+      <h2>Notifiche</h2>
+      <div class="group">
+        <label class="row">
+          <span class="grow">Posizione sullo schermo</span>
+          <select data-key="toastCorner">
+            <option value="top-right">In alto a destra</option>
+            <option value="top-left">In alto a sinistra</option>
+            <option value="bottom-right">In basso a destra</option>
+            <option value="bottom-left">In basso a sinistra</option>
+          </select>
+        </label>
+        <label class="row">
+          <span class="grow">Durante i trasferimenti<span class="hint">Con «Solo inizio e fine» l'avanzamento resta nell'isola in alto; la notifica ricompare a trasferimento finito.</span></span>
+          <select data-key="toastProgress">
+            <option value="show">Mostra l'avanzamento</option>
+            <option value="hide">Solo inizio e fine</option>
+          </select>
+        </label>
+      </div>
+      <h2>Velocità</h2>
+      <div class="group">
+        <label class="row">
+          <span class="grow">Invio parallelo<span class="hint">Quanti pezzi e file viaggiano insieme verso un PC. «Massimo» sfrutta meglio reti cablate veloci e dischi SSD; «Ridotto» è più gentile con reti lente e dischi meccanici.</span></span>
+          <select data-key="parallel">
+            <option value="low">Ridotto</option>
+            <option value="auto">Automatico (consigliato)</option>
+            <option value="max">Massimo</option>
+          </select>
+        </label>
+      </div>
       <h2>Bluetooth</h2>
       <div class="group">
         <label class="row"><span class="grow">Trova i dispositivi vicini anche via Bluetooth<span class="hint" id="ble-state"></span></span><input type="checkbox" class="switch" data-key="bluetooth"></label>

@@ -139,13 +139,14 @@ function contentFor(v, card) {
         return { headline: ['Ricezione annullata.'], meta: what, dismiss: true };
       case 'interrupted':
         return {
+          wrap: true,
           headline: ['Ricezione da ', who, ' interrotta'],
           meta: `${v.error || 'La connessione si è interrotta'} · ${pct(v.progress)} ricevuto. Quando riprende l'invio, continua da qui senza ricominciare.`,
           progress: v.progress,
           actions: [['Scarta', () => wave.discardIncoming(v.id, v.resumeKey)]],
         };
       default:
-        return { headline: ['Ricezione da ', who, ' non riuscita.'], meta: v.error || what, dismiss: true };
+        return { wrap: true, headline: ['Ricezione da ', who, ' non riuscita.'], meta: v.error || what, dismiss: true };
     }
   }
 
@@ -161,9 +162,10 @@ function contentFor(v, card) {
     case 'interrupted': {
       const progress = `${pct(v.progress)} inviato`;
       if (v.autoResume) {
-        return { headline: ['Invio a ', who, ' in attesa'], meta: `${progress} · riparte da solo appena ${v.peerName} è di nuovo in rete`, actions: [['Scarta', () => wave.discardTransfer(v.id)]] };
+        return { wrap: true, headline: ['Invio a ', who, ' in attesa'], meta: `${progress} · riparte da solo appena ${v.peerName} è di nuovo in rete`, actions: [['Scarta', () => wave.discardTransfer(v.id)]] };
       }
       return {
+        wrap: true,
         headline: v.peerBack ? [who, ' è di nuovo raggiungibile'] : ['Invio a ', who, ' in pausa'],
         meta: v.peerBack
           ? `L'invio di ${what} si era fermato al ${pct(v.progress)}: riprende da lì, senza ricominciare.`
@@ -218,7 +220,7 @@ function contentFor(v, card) {
     case 'cancelled':
       return { headline: v.reason === 'remote' ? [who, ' ha annullato la ricezione.'] : ['Invio annullato.'], meta: what, dismiss: true };
     default:
-      return { headline: ['Invio a ', who, ' non riuscito.'], meta: failureHint(v.reason, v.detail) || FAILURE_LABEL[v.reason] || what, dismiss: true };
+      return { wrap: true, headline: ['Invio a ', who, ' non riuscito.'], meta: failureHint(v.reason, v.detail) || FAILURE_LABEL[v.reason] || what, dismiss: true };
   }
 }
 
@@ -231,21 +233,25 @@ function build(card, v) {
     'WaveDrop',
     h('span', { class: 'when' }, card.dataset.when),
     c.dismiss || !['pending', 'waiting'].includes(v.status)
-      ? h('button', { class: 'icon-btn x', svg: 'close', 'aria-label': 'Chiudi', onclick: () => wave.dismissToast(v.id) })
+      ? h('button', { class: 'icon-btn x', svg: 'close', 'aria-label': 'Chiudi', onclick: () => wave.dismissToast(v.cardId || v.id) })
       : null,
   );
-  const meta = h('div', { class: 'meta' }, c.meta);
+  // Progress lines stay on one line (a card that changes height flickers);
+  // explanations may take up to three.
+  const meta = h('div', { class: c.wrap ? 'meta wrap' : 'meta' }, c.meta);
   let bar = null;
   if (c.progress !== undefined) {
     bar = h('div', { class: c.progress === null ? 'progress indeterminate' : 'progress' }, h('i'));
   }
   const code = c.code ? h('div', { class: 'code' }, `${c.code.slice(0, 3)} ${c.code.slice(3)}`) : null;
   const text = h('div', { class: 'text' }, h('div', { class: 'headline' }, ...c.headline), code, meta, bar);
-  const actions = c.actions
+  const list = c.actions ? [...c.actions] : [];
+  if (v.status === 'sending' || v.status === 'receiving') list.unshift(['Nascondi', () => wave.hideToast(v.cardId || v.id)]);
+  const actions = list.length
     ? h(
         'div',
         { class: 'actions' },
-        c.actions.map(([label, onclick, kind]) => h('button', { class: kind ? `btn ${kind}` : 'btn', onclick }, label)),
+        list.map(([label, onclick, kind]) => h('button', { class: kind ? `btn ${kind}` : 'btn', onclick }, label)),
       )
     : null;
   const extra = (c.extra || []).filter(Boolean);
@@ -256,15 +262,21 @@ function build(card, v) {
 }
 
 function refresh(card, v, c = contentFor(v, card)) {
-  card._meta.textContent = c.meta;
+  card._meta.textContent = v.queued && !c.wrap ? `${c.meta} · +${v.queued} in coda` : c.meta;
   if (card._bar && typeof c.progress === 'number') card._bar.style.width = `${c.progress * 100}%`;
 }
 
 let soundOn = true;
 
-wave.on('toasts', ({ items: views, sound }) => {
+let corner = '';
+
+wave.on('toasts', ({ items: views, sound, corner: where = 'top-right' }) => {
   soundOn = sound;
-  const ids = new Set(views.map((v) => v.id));
+  if (where !== corner) {
+    corner = where;
+    document.body.className = `corner-${where}`;
+  }
+  const ids = new Set(views.map((v) => v.cardId || v.id));
   for (const [id, card] of cards) {
     if (ids.has(id)) continue;
     cards.delete(id);
@@ -275,15 +287,18 @@ wave.on('toasts', ({ items: views, sound }) => {
     }, 220);
   }
   for (const v of views) {
-    let card = cards.get(v.id);
+    const cardId = v.cardId || v.id;
+    let card = cards.get(cardId);
     if (!card) {
       card = h('div', { class: 'card' });
       card.dataset.when = timeFormat.format(new Date());
-      cards.set(v.id, card);
+      cards.set(cardId, card);
       stack.prepend(card);
       if (soundOn && ((v.kind === 'incoming' && (v.status === 'pending' || v.auto)) || v.kind === 'pairing')) chime();
     }
-    const key = `${v.kind}:${v.status}:${v.kind === 'pairing' ? v.attempts : ''}`;
+    // Rebuilt only when what it shows changes (another transfer, another state);
+    // otherwise just the line and the bar move.
+    const key = `${v.kind}:${v.id}:${v.status}:${v.kind === 'pairing' ? v.attempts : ''}:${v.peerBack ? 1 : 0}:${v.autoResume ? 1 : 0}`;
     if (card.dataset.key !== key) {
       card.dataset.key = key;
       build(card, v);
@@ -294,8 +309,12 @@ wave.on('toasts', ({ items: views, sound }) => {
   syncSize();
 });
 
+let sentHeight = -1;
 function syncSize() {
   const live = [...cards.values()].length + stack.querySelectorAll('.leaving').length;
-  wave.resizeToast(live ? Math.ceil(document.body.getBoundingClientRect().height) : 0);
+  const height = live ? Math.ceil(document.body.getBoundingClientRect().height) : 0;
+  if (height === sentHeight) return; // the window only moves when it must
+  sentHeight = height;
+  wave.resizeToast(height);
 }
 new ResizeObserver(syncSize).observe(stack);

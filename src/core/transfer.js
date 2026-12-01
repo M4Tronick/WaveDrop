@@ -46,8 +46,14 @@ const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_ASK_BYTES = 48 * 1024 * 1024; // the file list of up to MAX_FILES files
 const SPACE_MARGIN = 64 * 1024 * 1024; // leave the receiving disk a little room
 const SMALL_FILE = 2 * 1024 * 1024; // up to two chunks: sent several at once
-const PARALLEL_FILES = 8;
-const WINDOW = 4; // chunks of one file in flight at once (receiver side limit)
+const WINDOW = 16; // chunks of one file the receiver buffers at once (it says so in its answer)
+// How much travels at once, by the "Invio parallelo" setting: chunks of one
+// file in flight, big files side by side, small files side by side.
+const PARALLEL = {
+  low: { window: 2, big: 1, small: 4 }, // slow network or a mechanical disk
+  auto: { window: 8, big: 2, small: 8 },
+  max: { window: 16, big: 4, small: 16 }, // fast wired network, SSD on both sides
+};
 const PART_FILES = Number(process.env.WAVEDROP_PART_FILES) || 2000; // a bigger selection goes in parts of this many files…
 const PART_BYTES = 4 * 1024 ** 3; // …or of this many bytes, one request each
 const CHUNK_TIMEOUT_MS = 30_000; // a chunk that gets no answer: the link is gone
@@ -64,7 +70,7 @@ const PROGRESS_MS = 120;
 const KEEP_FINISHED_MS = 60_000;
 
 const ACTIVE = new Set(['queued', 'preparing', 'pairing', 'waiting', 'sending', 'pending', 'receiving']);
-const agent = new http.Agent({ keepAlive: true, maxSockets: 12 }); // PARALLEL_FILES plus room for /Cancel
+const agent = new http.Agent({ keepAlive: true, maxSockets: 72 }); // the "max" level in flight, plus /Cancel
 
 const clean = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
@@ -264,6 +270,7 @@ class TransferService extends EventEmitter {
     this.autoAccept = o.autoAccept;
     this.defaultSaveDir = o.defaultSaveDir;
     this.onFinished = o.onFinished || (() => {});
+    this.parallel = o.parallel || (() => 'auto'); // low | auto | max
     this.mobile = null; // set by MobileHub
     this.airdrop = null; // AirDropBridge, set by main on Linux (see airdrop.js)
     this.incoming = new Map();
@@ -1424,7 +1431,8 @@ class TransferService extends EventEmitter {
     t.accepted = true;
     t.session = { session: opened.answer.session, token: opened.answer.token };
     t.canSkip = opened.answer.skip === 1; // the receiver takes skip=1 for files we cannot read
-    t.window = Math.min(8, Math.max(1, Number(opened.answer.window) || 1)); // chunks it buffers per file
+    t.lanes = PARALLEL[this.parallel()] || PARALLEL.auto;
+    t.window = Math.min(t.lanes.window, Math.max(1, Number(opened.answer.window) || 1)); // what it buffers per file
     // What went before this part, and what the receiver already has of it.
     t.sent = t.files.slice(0, from).reduce((n, f) => n + f.size, 0);
     if (!files.length) return;
@@ -1501,9 +1509,24 @@ class TransferService extends EventEmitter {
         }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(PARALLEL_FILES, small.length) }, worker));
+    const lanes = t.lanes || PARALLEL.auto;
+    await Promise.all(Array.from({ length: Math.min(lanes.small, small.length) }, worker));
     if (failure) throw failure;
-    for (const f of big) await this._sendOrSkip(peer, t, key, f, files[f]);
+    // Big files side by side too (each with its own chunks in flight): more
+    // connections fill a fast link better, at the cost of more disk seeking.
+    let nextBig = 0;
+    const bigWorker = async () => {
+      while (!failure && nextBig < big.length) {
+        const f = big[nextBig++];
+        try {
+          await this._sendOrSkip(peer, t, key, f, files[f]);
+        } catch (err) {
+          failure = failure || err;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(lanes.big, big.length) }, bigWorker));
+    if (failure) throw failure;
   }
 
   // A file that turns out unreadable (in use, no permission) or changes while

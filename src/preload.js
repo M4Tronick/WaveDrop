@@ -69,6 +69,7 @@ contextBridge.exposeInMainWorld('wave', {
   openOverlay: () => ipcRenderer.send('overlay:open'),
   hideOverlay: () => ipcRenderer.send('overlay:hide'),
   dismissToast: (id) => ipcRenderer.send('toast:dismiss', id),
+  hideToast: (id) => ipcRenderer.send('toast:hide', id),
   resizeToast: (height) => ipcRenderer.send('toast:resize', height),
   islandMode: (mode) => ipcRenderer.send('island:mode', mode),
 });

@@ -50,6 +50,7 @@ const HOTKEYS =
     : ['Control+Alt+D', 'Control+Shift+Space', 'Alt+Shift+D', 'Control+Alt+W'];
 const VISIBILITIES = ['everyone', 'contacts', 'off'];
 const TOAST_WIDTH = 400;
+const TOAST_CORNERS = ['top-right', 'top-left', 'bottom-right', 'bottom-left'];
 const ISLAND_SIZES = {
   idle: { width: 170, height: 16 },
   hover: { width: 230, height: 40 },
@@ -142,6 +143,7 @@ async function init() {
     contacts,
     profile: () => ({ name: settings.get('name'), platform: process.platform, color: settings.get('color') }),
     visibility: () => settings.get('visibility'),
+    parallel: () => settings.get('parallel'),
     jobsStore: listStore(path.join(userData, 'jobs.json')), // interrupted sends
     resumeStore: listStore(path.join(userData, 'resume.json')), // half receptions
     hello: () => discovery.hello(),
@@ -811,25 +813,81 @@ function dropToast(id) {
   pushToasts();
 }
 
-function pushToasts() {
-  if (!toast || toast.isDestroyed()) return; // not created yet (devices found at startup)
-  const items = [];
+// Transfers with one device share one card: queued sends, the parts of a big
+// selection and one file after another update it in place, instead of cards
+// sliding in and out. The card shows the transfer in progress (else the one
+// paused, else queued, else the last to finish). Asks to accept and texts
+// keep cards of their own.
+const PROGRESS_STATUSES = new Set(['sending', 'receiving']);
+const LEAD_ORDER = ['sending', 'receiving', 'waiting', 'preparing', 'pairing', 'interrupted', 'queued'];
+const hiddenCards = new Set(); // cards the user hid while their transfer runs
+
+function cardKey(v) {
+  if (v.kind === 'outgoing') return `out:${v.peerId}`;
+  // An ask waiting for a click keeps its own card; one accepted by itself
+  // (trusted contact, next part, resume) joins the device's card at once.
+  if (v.kind === 'incoming' && (v.status !== 'pending' || v.auto) && !v.isText && v.via !== 'airdrop' && v.sender) return `in:${v.sender.id}`;
+  return null;
+}
+
+function toastViews() {
+  const views = [];
   for (const [id, { kind, data }] of toasts) {
     if (kind === 'incoming') {
       const e = transfers.incoming.get(id);
-      if (e) items.push({ kind, ...transfers.viewIncoming(e) });
-      else if (data) items.push({ kind, ...data }); // AirDrop: already stored, nothing to track
+      if (e) views.push({ kind, ...transfers.viewIncoming(e) });
+      else if (data) views.push({ kind, ...data }); // AirDrop: already stored, nothing to track
     } else if (kind === 'outgoing') {
       const o = transfers.outgoing.get(id);
-      if (o) items.push({ kind, ...transfers.viewOutgoing(o) });
+      if (o) views.push({ kind, ...transfers.viewOutgoing(o) });
     } else if (kind === 'pairing') {
       const p = transfers.pairings.get(id);
-      if (p) items.push({ kind, ...transfers.viewPairing(p) });
+      if (p) views.push({ kind, ...transfers.viewPairing(p) });
     } else {
-      items.push({ kind, id, ...data });
+      views.push({ kind, id, ...data });
     }
   }
-  toast.webContents.send('toasts', { items, sound: settings.get('sound') });
+  return views;
+}
+
+function pushToasts() {
+  if (!toast || toast.isDestroyed()) return; // not created yet (devices found at startup)
+  const items = [];
+  const groups = new Map();
+  for (const v of toastViews()) {
+    const key = cardKey(v);
+    if (!key) items.push(v);
+    else if (groups.has(key)) groups.get(key).push(v);
+    else {
+      groups.set(key, [v]);
+      items.push(key); // keeps the card where it first appeared
+    }
+  }
+  const hideProgress = settings.get('toastProgress') === 'hide';
+  const out = [];
+  for (const item of items) {
+    if (typeof item !== 'string') {
+      out.push(item);
+      continue;
+    }
+    const list = groups.get(item);
+    const rank = (v) => {
+      const i = LEAD_ORDER.indexOf(v.status);
+      return i < 0 ? LEAD_ORDER.length + 1 - (v.endedAt || 0) / 1e13 : i;
+    };
+    const lead = list.reduce((a, b) => (rank(b) < rank(a) ? b : a));
+    const queued = list.filter((v) => v !== lead && (v.status === 'queued' || ACTIVE.has(v.status))).length;
+    if (!PROGRESS_STATUSES.has(lead.status)) hiddenCards.delete(item); // shown again at the end
+    else if (hideProgress || hiddenCards.has(item)) continue;
+    out.push({ ...lead, cardId: item, queued });
+  }
+  toast.webContents.send('toasts', { items: out, sound: settings.get('sound'), corner: settings.get('toastCorner') });
+}
+
+// Closes a card; a shared one takes all its transfers with it.
+function dismissCard(id) {
+  if (!String(id).includes(':')) return dropToast(id);
+  for (const v of toastViews()) if (cardKey(v) === id) dropToast(v.id);
 }
 
 // ───────────── settings ─────────────
@@ -871,6 +929,9 @@ function cleanPatch(patch = {}) {
   if (HOTKEYS.includes(patch.hotkey)) out.hotkey = patch.hotkey;
   if (Number.isInteger(patch.color) && patch.color >= 0 && patch.color < 8) out.color = patch.color;
   ['askWhere', 'senderFolders', 'autoAcceptTrusted', 'sound', 'island', 'bluetooth', 'loginItem', 'sendTo', 'autoUpdate'].forEach(bool);
+  if (['low', 'auto', 'max'].includes(patch.parallel)) out.parallel = patch.parallel;
+  if (TOAST_CORNERS.includes(patch.toastCorner)) out.toastCorner = patch.toastCorner;
+  if (['show', 'hide'].includes(patch.toastProgress)) out.toastProgress = patch.toastProgress;
   if (airdrop) bool('airdrop');
   return out;
 }
@@ -896,6 +957,10 @@ function applySettings(patch) {
   if (loginItem !== undefined) app.setLoginItemSettings({ openAtLogin: loginItem, ...loginOptions() });
   if (sendTo !== undefined) setSendTo(sendTo);
 
+  if (stored.toastCorner || stored.toastProgress) {
+    toastBounds = null; // re-place the window in its new corner
+    pushToasts();
+  }
   if (stored.visibility && stored.visibility !== before.visibility) {
     if (before.visibility === 'everyone') discovery.bye();
     discovery.announce();
@@ -1246,14 +1311,40 @@ ipcMain.handle('open-settings', (_e, section) => openSettings(section));
 
 ipcMain.on('overlay:open', () => openOverlay());
 ipcMain.on('overlay:hide', () => hideOverlay());
-ipcMain.on('toast:dismiss', (_e, id) => dropToast(id));
+ipcMain.on('toast:dismiss', (_e, id) => dismissCard(id));
+// "Nascondi": out of the way while the transfer runs; back when it ends.
+ipcMain.on('toast:hide', (_e, id) => {
+  hiddenCards.add(String(id));
+  pushToasts();
+});
 
+// The notifications window, in the chosen corner. Moved only when its size
+// or corner really changes: repositioning it at every progress tick is what
+// made the cards flicker.
+let toastBounds = null;
 ipcMain.on('toast:resize', (_e, height) => {
-  if (!height) return toast.hide();
+  if (!height) {
+    toastBounds = null;
+    return toast.hide();
+  }
   const wa = screen.getPrimaryDisplay().workArea;
-  toast.setBounds({ x: wa.x + wa.width - TOAST_WIDTH - 8, y: wa.y + 8, width: TOAST_WIDTH, height: Math.ceil(height) });
-  if (!toast.isVisible()) toast.showInactive();
-  toast.moveTop();
+  const corner = settings.get('toastCorner') || 'top-right';
+  const h = Math.min(Math.ceil(height), wa.height - 16);
+  const bounds = {
+    x: corner.endsWith('left') ? wa.x + 8 : wa.x + wa.width - TOAST_WIDTH - 8,
+    y: corner.startsWith('bottom') ? wa.y + wa.height - h - 8 : wa.y + 8,
+    width: TOAST_WIDTH,
+    height: h,
+  };
+  const same = toastBounds && ['x', 'y', 'width', 'height'].every((k) => toastBounds[k] === bounds[k]);
+  if (!same) {
+    toast.setBounds(bounds);
+    toastBounds = bounds;
+  }
+  if (!toast.isVisible()) {
+    toast.showInactive();
+    toast.moveTop();
+  }
 });
 
 ipcMain.on('island:mode', (_e, mode) => {

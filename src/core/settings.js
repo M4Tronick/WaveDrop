@@ -26,6 +26,9 @@ class Settings {
       island: true,
       bluetooth: true,
       autoUpdate: true, // check the GitHub releases for new versions
+      parallel: 'auto', // how much travels at once: low | auto | max (see transfer.js)
+      toastCorner: 'top-right', // where notifications appear: top-/bottom- left/right
+      toastProgress: 'show', // during transfers: show the progress card, or 'hide' it until the end
       theme: 'system', // system | light | dark
       hotkey: process.platform === 'darwin' ? 'Command+Shift+Option+D' : 'Control+Alt+D',
       ...defaults,
