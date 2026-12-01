@@ -33,6 +33,9 @@ contextBridge.exposeInMainWorld('wave', {
   pickAndSend: invoke('pick-and-send'),
   peerMenu: invoke('peer:menu'),
   cancel: invoke('cancel'),
+  resumeTransfer: invoke('transfer:resume'),
+  discardTransfer: invoke('transfer:discard'),
+  discardIncoming: invoke('incoming:discard'),
   pairCode: invoke('pair:code'),
   pairPeer: invoke('pair:peer'),
 

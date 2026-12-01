@@ -84,14 +84,17 @@ function startWorkers() {
         if (p) error ? p.reject(authError()) : p.resolve(Buffer.from(data));
         drain();
       });
-      w.worker.on('error', () => {
-        // A worker that dies takes its jobs with it; fall back to this thread.
-        workers = false;
+      const fallBack = () => {
+        // A worker that dies takes its jobs with it; finish them on this thread.
+        if (workers && workers.includes(w)) workers = false;
+        queue.length = 0;
         for (const [id, p] of pending) {
           pending.delete(id);
           p.retry();
         }
-      });
+      };
+      w.worker.on('error', fallBack);
+      w.worker.on('exit', () => workers && workers.includes(w) && fallBack());
       return w;
     });
   } catch {
@@ -138,9 +141,17 @@ const sealChunkAsync = (key, session, file, index, last, data) => inPool('seal',
 /** Opens a chunk; rejects with code AUTH if it was tampered with. */
 const openChunkAsync = (key, session, file, index, last, data) => inPool('open', key, session, file, index, last, data);
 
+// Stops the workers. Jobs still in their hands are finished here instead,
+// so nobody waits forever for a chunk (the next call starts a fresh pool).
 function stopPool() {
-  if (workers) for (const w of workers) w.worker.terminate();
+  const old = workers;
   workers = null;
+  queue.length = 0;
+  for (const [id, p] of pending) {
+    pending.delete(id);
+    p.retry();
+  }
+  if (old) for (const w of old) w.worker.terminate();
 }
 
 module.exports = { NATIVE, sealChunk, openChunk, sealChunkAsync, openChunkAsync, stopPool };

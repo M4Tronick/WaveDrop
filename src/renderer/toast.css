@@ -91,9 +91,12 @@ body { padding: 6px 12px 18px; }
   font-size: 11.5px;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  /* Up to three lines: explanations (why it stopped, what to do) must be read whole. */
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .progress {
@@ -158,3 +161,9 @@ body { padding: 6px 12px 18px; }
 }
 .trust { display: flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 12px; color: var(--text-2); cursor: pointer; }
 .trust input { margin: 0; accent-color: var(--accent); }
+
+/* Files left out of a transfer, with the reason. */
+.skipped { margin-top: 8px; padding: 8px 10px; border-radius: 10px; background: var(--btn); font-size: 11.5px; line-height: 1.45; color: var(--text-2); }
+.skipped-title { font-weight: 600; color: var(--text); margin-bottom: 2px; }
+.skipped-row { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.skipped-row b { font-weight: 600; color: var(--text); }

@@ -166,4 +166,9 @@ class History {
   }
 }
 
-module.exports = { loadIdentity, resetIdentity, Contacts, History };
+// A list kept in a JSON file (interrupted sends, half receptions).
+function listStore(file) {
+  return { load: () => readJson(file, []), save: (list) => writeJson(file, list) };
+}
+
+module.exports = { loadIdentity, resetIdentity, Contacts, History, listStore };

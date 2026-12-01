@@ -16,7 +16,12 @@
 //                        h ignore it, so older versions and phones still work.
 //                        A file the sender cannot read goes as skip=1 (signed
 //                        with hm); only receivers whose answer said skip: 1.
-//   POST /Cancel         sender aborts
+//   POST /Cancel         sender aborts (a transfer it may resume later)
+//
+// Sends to one device queue up; parts and resume: see "sending" below. An
+// /Ask may carry rid (this request's resume id), group/part/parts (one part of
+// a big selection: the receiver accepts the group once) and resume (rid seen
+// before: the receiver answers with what it already has).
 //   /m/…                 phone web app and its API (see mobile.js)
 //
 // Every request after pairing is bound to the pinned public keys, so only the
@@ -43,6 +48,14 @@ const SPACE_MARGIN = 64 * 1024 * 1024; // leave the receiving disk a little room
 const SMALL_FILE = 2 * 1024 * 1024; // up to two chunks: sent several at once
 const PARALLEL_FILES = 8;
 const WINDOW = 4; // chunks of one file in flight at once (receiver side limit)
+const PART_FILES = Number(process.env.WAVEDROP_PART_FILES) || 2000; // a bigger selection goes in parts of this many files…
+const PART_BYTES = 4 * 1024 ** 3; // …or of this many bytes, one request each
+const CHUNK_TIMEOUT_MS = 30_000; // a chunk that gets no answer: the link is gone
+const RESUME_KEEP_MS = 7 * 24 * 60 * 60_000; // half-received files wait this long
+const CHECKPOINT_MS = 1000; // how often a transfer in progress notes where it is
+const GROUP_KEEP_MS = 6 * 60 * 60_000; // later parts of an accepted group need no click
+// Failures of the link rather than of the transfer: the send waits to resume.
+const LINK_ERRORS = new Set(['UNREACHABLE', 'CONNECTION', 'TIMEOUT', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN', 'ECONNABORTED']);
 const CONNECT_TIMEOUT_MS = 8000; // a LAN device answers in milliseconds; a firewall never
 const THUMBNAIL_TIMEOUT_MS = 4000;
 const MAX_THUMBNAIL_CHARS = 400_000;
@@ -50,7 +63,7 @@ const MAX_TEXT = 100_000;
 const PROGRESS_MS = 120;
 const KEEP_FINISHED_MS = 60_000;
 
-const ACTIVE = new Set(['preparing', 'pairing', 'waiting', 'sending', 'pending', 'receiving']);
+const ACTIVE = new Set(['queued', 'preparing', 'pairing', 'waiting', 'sending', 'pending', 'receiving']);
 const agent = new http.Agent({ keepAlive: true, maxSockets: 12 }); // PARALLEL_FILES plus room for /Cancel
 
 const clean = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
@@ -93,6 +106,23 @@ class Meter {
     const r = this.rate();
     return r > 0 ? Math.ceil(remaining / r) : null;
   }
+}
+
+// [from, to) index ranges of a selection, each within PART_FILES / PART_BYTES.
+function splitParts(files) {
+  const parts = [];
+  let from = 0;
+  let bytes = 0;
+  files.forEach((f, i) => {
+    if (i > from && (i - from >= PART_FILES || bytes + f.size > PART_BYTES)) {
+      parts.push([from, i]);
+      from = i;
+      bytes = 0;
+    }
+    bytes += f.size;
+  });
+  parts.push([from, files.length]);
+  return parts;
 }
 
 const withTimeout = (promise, ms) => Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), ms).unref())]);
@@ -241,6 +271,13 @@ class TransferService extends EventEmitter {
     this.pairings = new Map();
     this.reserved = new Set();
     this.port = 0;
+    this.lanes = new Map(); // device id -> promise of the last job queued for it
+    this.groups = new Map(); // "sender|group" -> { saveDir, topDirs, at }: parts accepted
+    this.resumeIn = new Map(); // "sender|rid" -> what a broken reception already has
+    this.jobsStore = o.jobsStore || null; // { load(), save(list) }: interrupted sends
+    this.resumeStore = o.resumeStore || null; // { load(), save(list) }: half receptions
+    this._loadJobs();
+    this._loadResume();
   }
 
   // Prefers a fixed port so phones can bookmark the web app; falls back to any.
@@ -272,8 +309,26 @@ class TransferService extends EventEmitter {
   }
 
   stop() {
-    for (const t of this.outgoing.values()) if (ACTIVE.has(t.status)) this.cancelOutgoing(t.id);
-    for (const e of this.incoming.values()) if (ACTIVE.has(e.status)) this.cancelIncoming(e.id);
+    this.stopping = true;
+    // Sends to PCs still queued or running become interrupted, and receptions
+    // in progress keep what arrived: the next start offers to continue them.
+    for (const t of this.outgoing.values()) {
+      if (!ACTIVE.has(t.status)) continue;
+      if (this._resumable(t)) {
+        t.status = 'interrupted';
+        t.reason = 'closed';
+      }
+      t.abort.abort();
+      t.codeWaiter?.reject(codeError('ABORTED'));
+    }
+    this._saveJobs();
+    for (const e of this.incoming.values()) {
+      if (e.status === 'receiving' && e.rid) {
+        e.status = 'interrupted';
+        e.error = 'WaveDrop è stato chiuso';
+        this._keepForResume(e);
+      } else if (ACTIVE.has(e.status)) this.cancelIncoming(e.id);
+    }
     this.mobile?.stop();
     this.server?.close();
     agent.destroy();
@@ -493,6 +548,12 @@ class TransferService extends EventEmitter {
     const list = files.map((f) => ({ name: sanitizeRelPath(f && f.name), size: Number(f && f.size), next: 0, done: false, pending: new Map() }));
     if (list.some((f) => !Number.isSafeInteger(f.size) || f.size < 0)) return reply(res, 400, { error: 'bad size' });
 
+    // Resume and parts (see the header). Text-only requests have neither.
+    const rid = typeof r.rid === 'string' && r.rid.length <= 100 ? r.rid : null;
+    const group = typeof r.group === 'string' && r.group.length <= 100 ? r.group : null;
+    const part = Number.isInteger(r.part) && r.part >= 0 ? r.part : 0;
+    const parts = Number.isInteger(r.parts) && r.parts > part ? r.parts : 1;
+
     this.contacts.touch(contact.id, {
       name: clean(r.name, 40) || contact.name,
       platform: clean(r.platform, 16) || contact.platform,
@@ -529,11 +590,32 @@ class TransferService extends EventEmitter {
       peerPk,
       lastEmit: 0,
       auto: false,
+      rid,
+      group,
+      part,
+      parts,
     };
     this.incoming.set(entry.id, entry);
 
+    // A send that broke off: take back what we kept, no question asked (the
+    // user accepted it the first time).
+    const kept = rid && r.resume ? this.resumeIn.get(`${contact.id}|${rid}`) : null;
+    const resumed = kept && (await this._restore(entry, kept));
+    const accepted = group ? this.groups.get(`${contact.id}|${group}`) : null;
+
     let decision;
-    if (this.autoAccept(contact)) {
+    if (resumed) {
+      entry.auto = true;
+      entry.resumed = true;
+      decision = { accept: true, saveDir: entry.saveDir };
+      this.emit('incoming:new', entry);
+    } else if (accepted && Date.now() - accepted.at < GROUP_KEEP_MS) {
+      // A later part of a selection already accepted: same place, same folders.
+      entry.auto = true;
+      entry.topDirs = accepted.topDirs;
+      decision = { accept: true, saveDir: accepted.saveDir };
+      this.emit('incoming:new', entry);
+    } else if (this.autoAccept(contact)) {
       entry.auto = true;
       decision = { accept: true, saveDir: this.defaultSaveDir(entry) };
       this.emit('incoming:new', entry);
@@ -553,7 +635,7 @@ class TransferService extends EventEmitter {
     if (decision.accept && !res.destroyed && list.length) {
       // Say so now rather than fail halfway through a big transfer.
       const free = await freeSpace(decision.saveDir);
-      if (free != null && free < entry.totalSize + SPACE_MARGIN) {
+      if (free != null && free < entry.totalSize - entry.received + SPACE_MARGIN) {
         entry.status = 'failed';
         entry.error = 'Spazio su disco insufficiente per ricevere questi file';
         reply(res, 507, { accepted: false, reason: 'space' });
@@ -564,14 +646,19 @@ class TransferService extends EventEmitter {
     }
     if (decision.accept && !res.destroyed) {
       entry.saveDir = decision.saveDir;
-      const { key, msg } = P.answerSeal({
-        k1: entry.k1,
-        eA: entry.eA,
-        peerPk,
-        answer: { accepted: true, session: entry.id, token: entry.token, skip: 1, window: WINDOW },
-      });
+      if (group) this.groups.set(`${contact.id}|${group}`, { saveDir: entry.saveDir, topDirs: entry.topDirs, at: Date.now() });
+      if (resumed) this._forgetResume(`${contact.id}|${rid}`);
+      const answer = { accepted: true, session: entry.id, token: entry.token, skip: 1, window: WINDOW };
+      if (resumed) {
+        answer.resume = {
+          done: list.flatMap((f, i) => (f.done ? [i] : [])),
+          verified: list.flatMap((f, i) => (f.verified ? [i] : [])),
+          from: list.flatMap((f, i) => (!f.done && f.next > 0 ? [[i, f.next]] : [])),
+        };
+      }
+      const { key, msg } = P.answerSeal({ k1: entry.k1, eA: entry.eA, peerPk, answer });
       entry.key = Buffer.from(key);
-      entry.status = list.length ? 'receiving' : 'done';
+      entry.status = list.length && !list.every((f) => f.done) ? 'receiving' : 'done';
       reply(res, 200, msg);
       if (list.length) this._touchIdle(entry);
     } else {
@@ -713,6 +800,12 @@ class TransferService extends EventEmitter {
     file.got = (file.got || 0) + plain.length;
     entry.received += plain.length;
     this._touchIdle(entry);
+    // Now and then, note on disk how far we are: if this PC goes off without
+    // warning (a crash, a power cut), the transfer can still resume.
+    if (entry.rid && Date.now() - (entry.checkpoint || 0) > CHECKPOINT_MS) {
+      entry.checkpoint = Date.now();
+      this._keepForResume(entry);
+    }
     if (!last) return { status: 200, body: { ok: true } };
 
     const written = (await file.fh.stat()).size;
@@ -784,14 +877,135 @@ class TransferService extends EventEmitter {
   _remoteCancel(res, q) {
     const entry = this.incoming.get(q.get('s'));
     if (!entry || q.get('t') !== entry.token) return reply(res, 401);
-    this._abortIncoming(entry, 'cancelled');
+    // The sender stopped mid-way: keep what arrived, it may resume.
+    if (entry.status === 'receiving' && entry.rid && q.get('discard') !== '1') this._interruptIncoming(entry, `${entry.contact.name} ha messo in pausa l'invio`);
+    else this._abortIncoming(entry, 'cancelled');
     reply(res, 200, { ok: true });
   }
 
   _touchIdle(entry) {
     clearTimeout(entry.idle);
-    entry.idle = setTimeout(() => this._failIncoming(entry, 'Connessione interrotta'), IDLE_TIMEOUT_MS);
+    entry.idle = setTimeout(() => this._interruptIncoming(entry, 'La connessione si è interrotta'), IDLE_TIMEOUT_MS);
     entry.idle.unref?.();
+  }
+
+  // The link went away (or the sender paused): a reception that can be
+  // resumed keeps its files; one that cannot (older senders) fails.
+  _interruptIncoming(entry, message) {
+    if (entry.status !== 'receiving') return;
+    if (!entry.rid) return this._failIncoming(entry, message);
+    entry.status = 'interrupted';
+    entry.error = message;
+    this._finishIfOver(entry);
+    this.emit('incoming:update', entry);
+  }
+
+  // What a broken reception has, kept on disk with its half files until the
+  // sender comes back (or RESUME_KEEP_MS passes).
+  _keepForResume(entry) {
+    const state = {
+      key: `${entry.contact.id}|${entry.rid}`,
+      sender: entry.contact.id,
+      senderName: entry.contact.name,
+      rid: entry.rid,
+      saveDir: entry.saveDir,
+      topDirs: [...entry.topDirs],
+      at: Date.now(),
+      size: entry.totalSize,
+      received: entry.received,
+      files: entry.files.map((f) => ({
+        name: f.name,
+        size: f.size,
+        done: !!f.done,
+        skipped: !!f.skipped,
+        verified: !!f.verified,
+        dest: f.dest || null,
+        part: !f.done && f.part ? f.part : null,
+        next: f.done ? 0 : f.next || 0,
+      })),
+    };
+    this.resumeIn.set(state.key, state);
+    this._saveResume();
+  }
+
+  async _restore(entry, state) {
+    const files = entry.files;
+    if (files.length !== state.files.length || files.some((f, i) => f.name !== state.files[i].name || f.size !== state.files[i].size)) return false;
+    entry.saveDir = state.saveDir;
+    entry.topDirs = new Map(state.topDirs);
+    for (const top of entry.topDirs.values()) this.reserved.add(top);
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const s = state.files[i];
+      if (s.done) {
+        Object.assign(f, { done: true, skipped: s.skipped, verified: s.verified, dest: s.dest });
+        if (!s.skipped && s.dest) entry.paths.push(s.dest);
+        entry.received += f.size;
+        continue;
+      }
+      if (!s.part || !s.next || !fs.existsSync(s.part)) {
+        if (s.part) await fsp.rm(s.part, { force: true }).catch(() => {});
+        continue;
+      }
+      // Keep the whole chunks that arrived; their SHA-256 is rebuilt from disk
+      // so the check at the end still covers the entire file.
+      const keep = Math.min(s.next * P.CHUNK_SIZE, f.size);
+      const fh = await fsp.open(s.part, 'r+');
+      try {
+        const have = (await fh.stat()).size;
+        const next = Math.min(s.next, Math.floor(have / P.CHUNK_SIZE));
+        const bytes = Math.min(next * P.CHUNK_SIZE, keep);
+        await fh.truncate(bytes);
+        const hash = crypto.createHash('sha256');
+        const buf = Buffer.allocUnsafe(4 * P.CHUNK_SIZE);
+        for (let at = 0; at < bytes; ) {
+          const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, bytes - at), at);
+          if (!bytesRead) break;
+          hash.update(buf.subarray(0, bytesRead));
+          at += bytesRead;
+        }
+        Object.assign(f, { dest: s.dest, part: s.part, next, got: bytes, hash });
+        this.reserved.add(s.dest);
+        entry.received += bytes;
+      } finally {
+        await fh.close();
+      }
+    }
+    return true;
+  }
+
+  _forgetResume(key) {
+    if (this.resumeIn.delete(key)) this._saveResume();
+  }
+
+  /** The user gives up a reception that was waiting to resume: its half files go. */
+  async discardIncoming(key) {
+    const state = this.resumeIn.get(key);
+    if (!state) return;
+    for (const f of state.files) if (f.part) await fsp.rm(f.part, { force: true }).catch(() => {});
+    this._forgetResume(key);
+    this.emit('resume-in');
+  }
+
+  listResumeIn() {
+    return [...this.resumeIn.values()].map((s) => ({ key: s.key, sender: s.senderName, size: s.size, received: s.received, at: s.at, files: s.files.length }));
+  }
+
+  _loadResume() {
+    const list = (this.resumeStore && this.resumeStore.load()) || [];
+    for (const s of list) {
+      if (!s || !s.key) continue;
+      if (Date.now() - s.at > RESUME_KEEP_MS) {
+        for (const f of s.files || []) if (f.part) fs.rm(f.part, { force: true }, () => {});
+        continue;
+      }
+      this.resumeIn.set(s.key, s);
+    }
+    if (list.length !== this.resumeIn.size) this._saveResume();
+  }
+
+  _saveResume() {
+    this.resumeStore?.save([...this.resumeIn.values()]);
   }
 
   async _discardPartials(entry) {
@@ -852,6 +1066,17 @@ class TransferService extends EventEmitter {
     entry.endedAt = Date.now();
     clearTimeout(entry.idle);
     entry.key = null;
+    if (entry.rid && entry.checkpoint && entry.status !== 'interrupted') this._forgetResume(`${entry.contact.id}|${entry.rid}`);
+    if (entry.status === 'interrupted') {
+      // Waiting for the sender to come back: files stay, no history yet.
+      for (const f of entry.files) {
+        if (f.fh) f.fh.close().catch(() => {});
+        f.fh = null;
+      }
+      this._keepForResume(entry);
+      setTimeout(() => this.incoming.delete(entry.id), KEEP_FINISHED_MS).unref();
+      return;
+    }
     if (entry.status !== 'done') this._discardPartials(entry);
     for (const top of entry.topDirs.values()) this.reserved.delete(top);
     this.onFinished({
@@ -888,6 +1113,10 @@ class TransferService extends EventEmitter {
       error: e.error || null,
       verified: incomingVerified(e),
       skipped: e.files.filter((x) => x.skipped).length,
+      resumed: !!e.resumed,
+      part: e.parts > 1 ? e.part + 1 : null,
+      parts: e.parts > 1 ? e.parts : null,
+      resumeKey: e.status === 'interrupted' ? `${e.contact.id}|${e.rid}` : null,
     };
   }
 
@@ -898,57 +1127,155 @@ class TransferService extends EventEmitter {
     return null;
   }
 
-  async send(peer, { paths = [], text = null, pairOnly = false } = {}) {
-    if (this.activeFor(peer.id)) return null;
+  // ───────────── queue, parts, resume ─────────────
+  //
+  // Every send is a job in its device's queue: jobs to one device go one after
+  // the other, to different devices at the same time. A big selection goes in
+  // parts (PART_FILES / PART_BYTES), each its own request; the receiver accepts
+  // the first and the rest follow. When the link breaks, or the user pauses, a
+  // send to a PC becomes 'interrupted' (kept across restarts in jobsStore):
+  // once the device is back, resume() asks it what it already has, and only
+  // the missing files, and the rest of a half-sent one, go.
+
+  /** Queues a send; resolves with its id once it has finished (or stopped). */
+  send(peer, { paths = [], text = null, pairOnly = false } = {}) {
     const t = {
       id: crypto.randomUUID(),
+      rid: crypto.randomUUID(),
       peerId: peer.id,
       peerName: peer.name,
       peer: { address: peer.address, port: peer.port },
       transport: peer.transport || 'lan',
-      status: 'preparing',
+      status: 'queued',
       sent: 0,
       total: 0,
-      summary: pairOnly ? { items: 0, label: null, isFolder: false, isText: false, pairOnly: true } : describe([], text),
+      paths,
+      text,
+      pairOnly,
+      // What was picked, until the files are gathered: "«Foto»", "3 elementi".
+      summary: pairOnly
+        ? { items: 0, label: null, isFolder: false, isText: false, pairOnly: true }
+        : paths.length
+          ? { items: paths.length, label: paths.length === 1 ? path.basename(paths[0]) : null, isFolder: false, isText: false }
+          : describe([], text),
       abort: new AbortController(),
       startedAt: Date.now(),
       lastEmit: 0,
     };
+    return this._enqueue(t, peer);
+  }
+
+  _enqueue(t, peer) {
     this.outgoing.set(t.id, t);
     this._out(t, true);
+    const before = this.lanes.get(t.peerId) || Promise.resolve();
+    const job = before.then(() => this._run(t, peer)).then(() => t.id);
+    this.lanes.set(t.peerId, job.catch(() => {}));
+    return job;
+  }
 
+  /** Continues an interrupted send to `peer` (the device is back). */
+  resume(id, peer) {
+    const t = this.outgoing.get(id);
+    if (!t || t.status !== 'interrupted') return null;
+    Object.assign(t, {
+      status: 'queued',
+      reason: null,
+      detail: null,
+      endedAt: null,
+      peerBack: false,
+      resuming: true,
+      abort: new AbortController(),
+      peer: { address: peer.address, port: peer.port },
+      meter: null,
+    });
+    return this._enqueue(t, peer);
+  }
+
+  /** Gives up an interrupted send. */
+  discard(id) {
+    const t = this.outgoing.get(id);
+    if (!t || t.status !== 'interrupted') return;
+    this.outgoing.delete(id);
+    this._saveJobs();
+    this.emit('outgoing:update', { ...t, status: 'cancelled' });
+  }
+
+  /** Marks the interrupted sends to a device that just came back; returns them. */
+  deviceBack(peerId) {
+    const back = [];
+    for (const t of this.outgoing.values()) {
+      if (t.peerId === peerId && t.status === 'interrupted' && !t.peerBack) {
+        t.peerBack = true;
+        back.push(t);
+        this._out(t, true);
+      }
+    }
+    return back;
+  }
+
+  _resumable(t) {
+    return t.transport === 'lan' && !t.pairOnly && !(t.paths.length === 0 && t.text && !t.files);
+  }
+
+  async _run(t, peer) {
+    if (t.abort.signal.aborted) {
+      if (t.status !== 'interrupted') t.status = 'cancelled';
+      return this._finish(t);
+    }
+    t.status = 'preparing';
+    this._out(t, true);
     try {
-      if (pairOnly) {
+      if (t.pairOnly) {
         if (t.transport === 'mobile') throw codeError('PHONE_QR', 'I telefoni si collegano con il codice QR');
         if (t.transport === 'airdrop') throw codeError('AIRDROP_PAIR', 'I dispositivi Apple non si abbinano');
         await this._pair(peer, t);
         t.status = 'done';
-        return t.id;
+        return;
       }
-      const onProgress = (n) => {
-        t.found = n;
-        this._out(t);
-      };
-      const { files, skipped } = paths.length ? await collectFiles(paths, { onProgress }) : { files: [], skipped: [] };
-      t.skipped = skipped;
-      t.fileCount = files.length;
-      if (!files.length) t.detail = skipped.length ? skipped[0].name : null;
-      if (!files.length && !text) throw codeError(skipped.length ? 'UNREADABLE' : 'NOTHING', 'Nessun file da inviare');
-      t.total = files.reduce((n, f) => n + f.size, 0);
-      t.summary = describe(files, text);
-      const thumbnail = files.length ? await withTimeout(this.thumbnail(files[0].abs).catch(() => null), THUMBNAIL_TIMEOUT_MS) : null;
+      if (!t.files) {
+        const onProgress = (n) => {
+          t.found = n;
+          this._out(t);
+        };
+        const { files, skipped } = t.paths.length ? await collectFiles(t.paths, { onProgress }) : { files: [], skipped: [] };
+        t.skipped = skipped;
+        t.fileCount = files.length;
+        if (!files.length) t.detail = skipped.length ? skipped[0].name : null;
+        if (!files.length && !t.text) throw codeError(skipped.length ? 'UNREADABLE' : 'NOTHING', 'Nessun file da inviare');
+        t.files = files;
+        t.total = files.reduce((n, f) => n + f.size, 0);
+        t.summary = describe(files, t.text);
+        t.parts = splitParts(files);
+        t.partIndex = 0;
+      }
+      if (t.thumbnail === undefined) {
+        t.thumbnail = t.files.length ? await withTimeout(this.thumbnail(t.files[0].abs).catch(() => null), THUMBNAIL_TIMEOUT_MS) : null;
+      }
       if (t.abort.signal.aborted) throw codeError('ABORTED');
 
       if (t.transport === 'mobile') {
-        await this.mobile.sendToPhone(t, peer, files, text, thumbnail);
+        await this.mobile.sendToPhone(t, peer, t.files, t.text, t.thumbnail);
       } else if (t.transport === 'airdrop') {
-        await this._sendAirDrop(peer, t, files, text);
+        await this._sendAirDrop(peer, t, t.files, t.text);
       } else {
         if (!this.contacts.get(peer.id)) await this._pair(peer, t);
-        await this._askAndUpload(peer, t, files, text, thumbnail);
+        for (let p = t.partIndex || 0; p < t.parts.length; p++) {
+          t.partIndex = p;
+          await this._askAndUpload(peer, t, p);
+          if (t.status === 'declined') return;
+        }
+        t.status = 'done';
       }
     } catch (err) {
-      if (t.abort.signal.aborted) t.status = 'cancelled';
+      if (t.status === 'interrupted') return; // stop() already decided
+      const paused = t.abort.signal.aborted && t.accepted && !t.cancelForGood;
+      if (this._resumable(t) && (paused || LINK_ERRORS.has(err.code))) {
+        // Waits for the device (or the user) to continue it.
+        t.status = 'interrupted';
+        t.reason = paused ? 'paused' : err.code;
+        if (paused) this._notifyCancel(t);
+      } else if (t.abort.signal.aborted) t.status = 'cancelled';
       else if (err.code === 'REMOTE_CANCELLED') {
         t.status = 'cancelled';
         t.reason = 'remote';
@@ -961,29 +1288,89 @@ class TransferService extends EventEmitter {
         this._notifyCancel(t);
       }
     } finally {
-      t.codeWaiter = null;
-      t.endedAt = Date.now();
-      if (t.status === 'done') t.sent = t.total;
-      this._out(t, true);
-      this.onFinished({
-        direction: 'out',
-        peer: t.peerName,
-        summary: t.summary,
-        size: t.total,
-        status: t.status,
-        reason: t.reason || null,
-        detail: t.detail || null,
-        verified: t.status === 'done' && outgoingVerified(t),
-        skipped: t.skipped ? t.skipped.length : 0,
-        text: text ? text.slice(0, 500) : null,
-        ...(t.transport === 'airdrop' ? { via: 'airdrop' } : {}),
-      });
-      setTimeout(() => this.outgoing.delete(t.id), KEEP_FINISHED_MS).unref();
+      this._finish(t);
     }
-    return t.id;
   }
 
-  async _askAndUpload(peer, t, files, text, thumbnail, retried = false) {
+  _finish(t) {
+    t.codeWaiter = null;
+    t.endedAt = Date.now();
+    if (t.status === 'done') t.sent = t.total;
+    this._out(t, true);
+    if (t.status === 'interrupted') {
+      this._saveJobs();
+      return;
+    }
+    if (t.resuming || t.accepted) this._saveJobs(); // it was in the list of resumable ones
+    this.onFinished({
+      direction: 'out',
+      peer: t.peerName,
+      summary: t.summary,
+      size: t.total,
+      status: t.status,
+      reason: t.reason || null,
+      detail: t.detail || null,
+      verified: t.status === 'done' && outgoingVerified(t),
+      skipped: t.skipped ? t.skipped.length : 0,
+      skippedList: (t.skipped || []).slice(0, 50),
+      text: t.text ? t.text.slice(0, 500) : null,
+      ...(t.transport === 'airdrop' ? { via: 'airdrop' } : {}),
+    });
+    setTimeout(() => this.outgoing.delete(t.id), KEEP_FINISHED_MS).unref();
+  }
+
+  // Interrupted sends (and ones still queued when the app closes) are kept
+  // with their file list, so they can resume after a restart.
+  _saveJobs() {
+    if (!this.jobsStore) return;
+    const list = [];
+    for (const t of this.outgoing.values()) {
+      // Running sends to PCs too, as interrupted: after a crash they resume.
+      const running = t.accepted && ACTIVE.has(t.status) && this._resumable(t);
+      if (t.status !== 'interrupted' && !running) continue;
+      list.push({
+        id: t.id,
+        rid: t.rid,
+        peerId: t.peerId,
+        peerName: t.peerName,
+        transport: t.transport,
+        paths: t.paths,
+        text: t.text,
+        files: t.files ? t.files.map(({ abs, name, size, mtimeMs }) => ({ abs, name, size, mtimeMs })) : null,
+        parts: t.parts || null,
+        partIndex: t.partIndex || 0,
+        total: t.total,
+        sent: t.sent,
+        summary: t.summary,
+        skipped: (t.skipped || []).slice(0, 50),
+        fileCount: t.fileCount || 0,
+        reason: t.reason || null,
+        startedAt: t.startedAt,
+      });
+    }
+    this.jobsStore.save(list);
+  }
+
+  _loadJobs() {
+    for (const j of (this.jobsStore && this.jobsStore.load()) || []) {
+      if (!j || !j.id || !j.peerId) continue;
+      this.outgoing.set(j.id, {
+        ...j,
+        files: j.files,
+        status: 'interrupted',
+        peer: {},
+        abort: new AbortController(),
+        lastEmit: 0,
+        endedAt: Date.now(),
+        restored: true,
+      });
+    }
+  }
+
+  async _askAndUpload(peer, t, p, retried = false) {
+    const [from, to] = t.parts[p];
+    const files = t.files.slice(from, to);
+    const text = p === 0 ? t.text : null;
     t.status = 'waiting';
     this._out(t, true);
     const contact = this.contacts.get(peer.id);
@@ -998,7 +1385,10 @@ class TransferService extends EventEmitter {
         color: me.color,
         files: files.map(({ name, size }) => ({ name, size })),
         text,
-        thumbnail,
+        thumbnail: p === 0 ? t.thumbnail : null,
+        rid: `${t.rid}:${p}`,
+        ...(t.parts.length > 1 ? { group: t.rid, part: p, parts: t.parts.length } : {}),
+        ...(t.resuming ? { resume: 1 } : {}),
       },
     });
     const res = await call(peer, 'POST', '/Ask', { json: { id: this.identity.id, ...msg }, signal: t.abort.signal });
@@ -1011,7 +1401,7 @@ class TransferService extends EventEmitter {
       this.contacts.remove(peer.id);
       this.emit('contacts');
       await this._pair(peer, t);
-      return this._askAndUpload(peer, t, files, text, thumbnail, true);
+      return this._askAndUpload(peer, t, p, true);
     }
     if (res.status === 401) throw codeError('AUTH');
     if (res.status !== 200) {
@@ -1031,19 +1421,21 @@ class TransferService extends EventEmitter {
       t.reason = 'declined';
       return;
     }
+    t.accepted = true;
     t.session = { session: opened.answer.session, token: opened.answer.token };
     t.canSkip = opened.answer.skip === 1; // the receiver takes skip=1 for files we cannot read
     t.window = Math.min(8, Math.max(1, Number(opened.answer.window) || 1)); // chunks it buffers per file
-    if (!files.length) {
-      t.status = 'done';
-      return;
-    }
+    // What went before this part, and what the receiver already has of it.
+    t.sent = t.files.slice(0, from).reduce((n, f) => n + f.size, 0);
+    if (!files.length) return;
 
     t.status = 'sending';
+    t.meter = null;
     this._out(t, true);
+    this._saveJobs();
     const key = Buffer.from(opened.key);
-    await this._sendAll(peer, t, key, files);
-    t.status = 'done';
+    await this._sendAll(peer, t, key, files, opened.answer.resume || null);
+    t.resuming = false; // the next part starts fresh
   }
 
   // To an Apple device through the AirDrop bridge: no pairing (AirDrop has
@@ -1079,10 +1471,24 @@ class TransferService extends EventEmitter {
   // ones, a request each, go several at once, so a folder of thousands of
   // little files does not wait on one round trip per file. The receiver keeps
   // each file's chunks in order, and different files are independent.
-  async _sendAll(peer, t, key, files) {
+  async _sendAll(peer, t, key, files, resume = null) {
+    const done = new Set(resume && Array.isArray(resume.done) ? resume.done : []);
+    const verified = new Set(resume && Array.isArray(resume.verified) ? resume.verified : []);
+    const from = new Map(resume && Array.isArray(resume.from) ? resume.from.filter((x) => Array.isArray(x)) : []);
     const small = [];
     const big = [];
-    files.forEach((file, f) => (file.size <= SMALL_FILE ? small : big).push(f));
+    files.forEach((file, f) => {
+      if (done.has(f)) {
+        t.sent += file.size;
+        if (verified.has(f)) t.verifiedFiles = (t.verifiedFiles || 0) + 1;
+        return;
+      }
+      const start = Math.max(0, Math.min(Number(from.get(f)) || 0, P.chunkCount(file.size) - 1));
+      if (start) t.sent += start * P.CHUNK_SIZE;
+      file.from = start;
+      (file.size <= SMALL_FILE ? small : big).push(f);
+    });
+    this._out(t, true);
     let next = 0;
     let failure = null;
     const worker = async () => {
@@ -1106,7 +1512,7 @@ class TransferService extends EventEmitter {
   async _sendOrSkip(peer, t, key, f, file) {
     const before = t.sent;
     try {
-      await this._sendFile(peer, t, key, f, file);
+      await this._sendFile(peer, t, key, f, file, file.from || 0);
     } catch (err) {
       if (!t.canSkip || !['UNREADABLE', 'CHANGED'].includes(err.code) || t.abort.signal.aborted) throw err;
       const { session } = t.session;
@@ -1117,7 +1523,7 @@ class TransferService extends EventEmitter {
       t.skipped = t.skipped || [];
       t.skipped.push({ name: file.name, reason: err.code });
       t.skippedLate = (t.skippedLate || 0) + 1;
-      t.sent = before + file.size; // keep the progress honest
+      t.sent = before + file.size - (file.from || 0) * P.CHUNK_SIZE; // keep the progress honest
       this._out(t);
     }
   }
@@ -1174,8 +1580,9 @@ class TransferService extends EventEmitter {
         }
         const job = (async () => {
           const sealed = await sealChunkAsync(key, session, f, c, last, plain);
-          const r = await call(peer, 'POST', route, { body: sealed, signal: t.abort.signal });
-          if (r.status === 410) throw codeError('REMOTE_CANCELLED');
+          const r = await call(peer, 'POST', route, { body: sealed, signal: t.abort.signal, timeout: CHUNK_TIMEOUT_MS });
+          // 410: the reception is over; if it broke on their side it can resume.
+          if (r.status === 410) throw codeError(r.body.reason === 'interrupted' || r.body.reason === 'failed' ? 'CONNECTION' : 'REMOTE_CANCELLED');
           if (r.status === 507) throw codeError('NO_SPACE');
           if (r.status === 422) throw fail('VERIFY_MISMATCH');
           if (r.status === 500 && r.body.reason === 'write') throw fail('REMOTE_WRITE');
@@ -1199,9 +1606,12 @@ class TransferService extends EventEmitter {
     }
   }
 
-  cancelOutgoing(id) {
+  // A send already accepted by a PC is paused, not lost (resume() continues
+  // it); `forGood` really stops it.
+  cancelOutgoing(id, forGood = false) {
     const t = this.outgoing.get(id);
     if (!t || !ACTIVE.has(t.status)) return;
+    t.cancelForGood = forGood;
     t.abort.abort();
     t.codeWaiter?.reject(codeError('ABORTED'));
     if (t.transport === 'mobile') this.mobile?.cancel(t);
@@ -1211,7 +1621,8 @@ class TransferService extends EventEmitter {
   _notifyCancel(t) {
     if (!t.session || t.transport === 'mobile') return;
     const { session, token } = t.session;
-    call(t.peer, 'POST', `/Cancel?s=${encodeURIComponent(session)}&t=${encodeURIComponent(token)}`, { timeout: 5000 }).catch(() => {});
+    const discard = t.cancelForGood || t.status === 'failed' ? '&discard=1' : '';
+    call(t.peer, 'POST', `/Cancel?s=${encodeURIComponent(session)}&t=${encodeURIComponent(token)}${discard}`, { timeout: 5000 }).catch(() => {});
   }
 
   _out(t, force = false) {
@@ -1235,12 +1646,28 @@ class TransferService extends EventEmitter {
       skipped: t.skipped ? t.skipped.length : 0,
       skippedNames: t.skipped ? t.skipped.slice(0, 3).map((x) => x.name) : [],
       verified: outgoingVerified(t),
+      ahead: t.status === 'queued' ? this._ahead(t) : 0,
+      part: t.parts && t.parts.length > 1 ? (t.partIndex || 0) + 1 : null,
+      parts: t.parts && t.parts.length > 1 ? t.parts.length : null,
+      peerBack: !!t.peerBack,
+      transport: t.transport,
+      autoResume: !!t.autoResume,
+      skippedList: (t.skipped || []).slice(0, 10),
       ...t.summary,
       progress: t.total ? t.sent / t.total : t.status === 'done' ? 1 : 0,
       rate: t.status === 'sending' && t.meter ? t.meter.rate() : 0,
       eta: t.status === 'sending' && t.meter ? t.meter.eta(t.total - t.sent) : null,
       endedAt: t.endedAt || null,
     };
+  }
+
+  _ahead(t) {
+    let n = 0;
+    for (const o of this.outgoing.values()) {
+      if (o === t) break;
+      if (o.peerId === t.peerId && (o.status === 'queued' || ACTIVE.has(o.status))) n++;
+    }
+    return n;
   }
 
   listOutgoing() {

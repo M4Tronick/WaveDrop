@@ -24,7 +24,7 @@ const crypto = require('crypto');
 const QRCode = require('qrcode');
 const P = require('./shared/protocol');
 const { Settings } = require('./core/settings');
-const { loadIdentity, resetIdentity, Contacts, History } = require('./core/store');
+const { loadIdentity, resetIdentity, Contacts, History, listStore } = require('./core/store');
 const { Discovery } = require('./core/discovery');
 const { TransferService, ACTIVE, call, describe } = require('./core/transfer');
 const { MobileHub, lanAddress } = require('./core/mobile');
@@ -142,6 +142,8 @@ async function init() {
     contacts,
     profile: () => ({ name: settings.get('name'), platform: process.platform, color: settings.get('color') }),
     visibility: () => settings.get('visibility'),
+    jobsStore: listStore(path.join(userData, 'jobs.json')), // interrupted sends
+    resumeStore: listStore(path.join(userData, 'resume.json')), // half receptions
     hello: () => discovery.hello(),
     avatarFile: () => (settings.get('avatar') ? avatarFile() : null),
     thumbnail: makeThumbnail,
@@ -176,6 +178,13 @@ async function init() {
   transfers.on('pairing', onPairing);
   transfers.on('contacts', contactsChanged);
   transfers.on('incoming:new', (entry) => {
+    if (entry.resumed) {
+      // The card that said "interrotta" gives way to the one receiving again.
+      for (const [id, card] of toasts) {
+        const old = card.kind === 'incoming' && transfers.incoming.get(id);
+        if (old && old.status === 'interrupted' && old.rid === entry.rid && old.contact.id === entry.contact.id) dropToast(id);
+      }
+    }
     toasts.set(entry.id, { kind: 'incoming' });
     pushToasts();
   });
@@ -391,8 +400,28 @@ function peerViews() {
   );
 }
 
+// Devices seen on the network now; one that comes back gets its interrupted
+// sends offered again ("X è di nuovo qui: riprendere?").
+let onlineIds = new Set();
+
 function refreshPeers() {
   for (const p of discovery.list()) fetchAvatar(p);
+  const now = new Set(discovery.list().map((p) => p.id));
+  for (const id of now) {
+    if (onlineIds.has(id)) continue;
+    for (const t of transfers.deviceBack(id)) {
+      const peer = findPeer(id);
+      if (t.autoResume && peer) {
+        t.autoResume = false; // the user already said "Riprendi"
+        transfers.resume(t.id, peer);
+        continue;
+      }
+      toasts.set(t.id, { kind: 'outgoing' });
+      scheduleDrop(t.id, 120_000);
+    }
+  }
+  onlineIds = now;
+  pushToasts();
   broadcast('peers', peerViews());
 }
 
@@ -660,7 +689,7 @@ function onIncomingUpdate(entry) {
   }
   if (!toasts.has(entry.id)) return;
   if (!ACTIVE.has(entry.status)) {
-    const linger = { done: entry.text ? 60000 : 15000, declined: 1500, 'cancelled-local': 2500 }[entry.status] || 6000;
+    const linger = { done: entry.text ? 60000 : entry.parts > 1 && entry.part < entry.parts - 1 ? 1500 : 15000, declined: 1500, 'cancelled-local': 2500, interrupted: 30000 }[entry.status] || 12000;
     scheduleDrop(entry.id, linger);
   }
   pushToasts();
@@ -752,8 +781,11 @@ function onOutgoingUpdate(t) {
   if (t.status === 'pairing' && !overlay.isVisible()) openOverlay();
   // While the overlay is hidden, sends (e.g. dropped on the island) report through toasts.
   if (!overlay.isVisible() && !toasts.has(t.id) && t.status !== 'pairing') toasts.set(t.id, { kind: 'outgoing' });
+  // Paused or cut off: say so even with the window open, with Riprendi / Scarta.
+  if (t.status === 'interrupted' && !toasts.has(t.id)) toasts.set(t.id, { kind: 'outgoing' });
   if (toasts.has(t.id)) {
-    if (!ACTIVE.has(t.status)) scheduleDrop(t.id, t.status === 'done' ? 5000 : 7000);
+    if (t.status === 'interrupted') scheduleDrop(t.id, t.peerBack ? 120_000 : 30_000);
+    else if (!ACTIVE.has(t.status)) scheduleDrop(t.id, t.status === 'done' ? (t.skipped && t.skipped.length ? 15000 : 5000) : 12000);
     pushToasts();
   }
 }
@@ -780,6 +812,7 @@ function dropToast(id) {
 }
 
 function pushToasts() {
+  if (!toast || toast.isDestroyed()) return; // not created yet (devices found at startup)
   const items = [];
   for (const [id, { kind, data }] of toasts) {
     if (kind === 'incoming') {
@@ -1056,7 +1089,28 @@ ipcMain.handle('peer:menu', (e, peerId) => {
   Menu.buildFromTemplate(template).popup({ window: win, callback: () => (dialogOpen = false) });
 });
 
-ipcMain.handle('cancel', (_e, id) => transfers.cancelOutgoing(id));
+ipcMain.handle('cancel', (_e, id, forGood) => transfers.cancelOutgoing(id, !!forGood));
+ipcMain.handle('transfer:resume', (_e, id) => {
+  const t = transfers.outgoing.get(id);
+  if (!t) return false;
+  const peer = findPeer(t.peerId);
+  if (!peer) {
+    // Not on the network now: it starts by itself as soon as it is back.
+    t.autoResume = true;
+    transfers.emit('outgoing:update', t);
+    return 'later';
+  }
+  transfers.resume(id, peer);
+  return true;
+});
+ipcMain.handle('transfer:discard', (_e, id) => {
+  transfers.discard(id);
+  dropToast(id);
+});
+ipcMain.handle('incoming:discard', (_e, id, key) => {
+  transfers.discardIncoming(String(key));
+  dropToast(id);
+});
 ipcMain.handle('pair:code', (_e, transferId, code) => transfers.submitCode(transferId, code));
 ipcMain.handle('pair:peer', (_e, peerId) => {
   const peer = findPeer(peerId);

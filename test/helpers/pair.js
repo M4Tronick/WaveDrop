@@ -9,8 +9,14 @@ const path = require('path');
 const { loadIdentity, Contacts } = require('../../src/core/store');
 const { TransferService } = require('../../src/core/transfer');
 
-async function makeNode(name, root) {
-  const dir = fs.mkdtempSync(path.join(root, `${name}-`));
+// A store kept in memory, standing in for the JSON files main.js uses.
+function memoryStore(initial = []) {
+  let data = initial;
+  return { load: () => data, save: (list) => (data = JSON.parse(JSON.stringify(list))) };
+}
+
+async function makeNode(name, root, { dir: existing, stores = {} } = {}) {
+  const dir = existing || fs.mkdtempSync(path.join(root, `${name}-`));
   const saveDir = path.join(dir, 'Ricevuti');
   const identity = loadIdentity(dir);
   const contacts = new Contacts(dir, identity);
@@ -26,14 +32,16 @@ async function makeNode(name, root) {
     autoAccept: () => true,
     defaultSaveDir: () => saveDir,
     onFinished: (h) => finished.push(h),
+    jobsStore: stores.jobs,
+    resumeStore: stores.resume,
   });
   await service.start(0);
   return { name, dir, saveDir, identity, contacts, service, finished };
 }
 
-async function pairedNodes(root = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-e2e-'))) {
-  const a = await makeNode('A', root);
-  const b = await makeNode('B', root);
+async function pairedNodes(root = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-e2e-')), opts = {}) {
+  const a = await makeNode('A', root, opts.a);
+  const b = await makeNode('B', root, opts.b);
   for (const [me, other] of [[a, b], [b, a]]) {
     me.contacts.upsert({ id: other.identity.id, pk: Buffer.from(other.identity.pk).toString('base64'), name: other.name, platform: 'win32', kind: 'desktop', trusted: true });
   }
@@ -54,4 +62,4 @@ async function sendAndWait(from, to, peer, opts) {
   return { out, received: to.finished[to.finished.length - 1] || null };
 }
 
-module.exports = { pairedNodes, sendAndWait };
+module.exports = { pairedNodes, sendAndWait, makeNode, memoryStore };

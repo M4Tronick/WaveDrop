@@ -293,7 +293,11 @@ function renderHistory(items) {
         .join(' · ');
       const show =
         it.direction === 'in' && ok && it.reveal ? h('button', { class: 'btn small', onclick: () => wave.showInFolder(it.reveal) }, 'Mostra') : null;
-      return h('div', { class: 'row hist' }, dir, h('div', { class: 'grow' }, h('div', { class: 'title' }, title), h('div', { class: 'sub' }, sub)), show);
+      // Why it did not work, and what was left out: in words, on demand.
+      const why = it.status === 'failed' ? failureHint(it.reason, it.detail) : null;
+      const left = it.skippedList && it.skippedList.length ? skippedBlock(it.skippedList) : null;
+      const more = why || left ? h('details', { class: 'hist-more' }, h('summary', {}, why ? 'Perché?' : `${it.skippedList.length} non inviati`), why ? h('div', { class: 'hist-why' }, why) : null, left) : null;
+      return h('div', { class: 'row hist' }, dir, h('div', { class: 'grow' }, h('div', { class: 'title' }, title), h('div', { class: 'sub' }, sub), more), show);
     }),
   );
   $('#history-empty').hidden = items.length > 0;

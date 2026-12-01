@@ -423,3 +423,7 @@ kbd {
 
 .pill-icon[data-icon] svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
 .me-ava { cursor: pointer; }
+
+/* "Invia a tutti" next to the files waiting for a device. */
+.pill-btn { margin-left: 10px; height: 26px; padding: 0 12px; border: none; border-radius: 13px; background: var(--accent); color: #fff; font-size: 12px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.pill-btn:hover { filter: brightness(1.08); }

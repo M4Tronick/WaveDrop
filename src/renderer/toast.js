@@ -109,8 +109,8 @@ function contentFor(v, card) {
       }
       case 'receiving':
         return {
-          headline: ['Ricezione da ', who, '…'],
-          meta: [pct(v.progress), `${formatBytes(v.received)} di ${size}`, speedText(v.rate), etaText(v.eta)].filter(Boolean).join(' · '),
+          headline: [v.resumed ? 'Ripresa della ricezione da ' : 'Ricezione da ', who, '…'],
+          meta: [v.parts ? `Parte ${v.part} di ${v.parts}` : null, pct(v.progress), `${formatBytes(v.received)} di ${size}`, speedText(v.rate), etaText(v.eta)].filter(Boolean).join(' · '),
           progress: v.progress,
           actions: [['Annulla', () => wave.respond(v.id, false)]],
         };
@@ -137,6 +137,13 @@ function contentFor(v, card) {
         return { headline: [who, " ha annullato l'invio."], meta: what, dismiss: true };
       case 'cancelled-local':
         return { headline: ['Ricezione annullata.'], meta: what, dismiss: true };
+      case 'interrupted':
+        return {
+          headline: ['Ricezione da ', who, ' interrotta'],
+          meta: `${v.error || 'La connessione si è interrotta'} · ${pct(v.progress)} ricevuto. Quando riprende l'invio, continua da qui senza ricominciare.`,
+          progress: v.progress,
+          actions: [['Scarta', () => wave.discardIncoming(v.id, v.resumeKey)]],
+        };
       default:
         return { headline: ['Ricezione da ', who, ' non riuscita.'], meta: v.error || what, dismiss: true };
     }
@@ -144,6 +151,30 @@ function contentFor(v, card) {
 
   const who = b(v.peerName);
   switch (v.status) {
+    case 'queued':
+      return {
+        headline: ['In coda per ', who],
+        meta: [what, v.ahead ? `${v.ahead} ${v.ahead === 1 ? 'invio' : 'invii'} prima` : null].filter(Boolean).join(' · '),
+        progress: null,
+        actions: [['Annulla', () => wave.cancel(v.id, true)]],
+      };
+    case 'interrupted': {
+      const progress = `${pct(v.progress)} inviato`;
+      if (v.autoResume) {
+        return { headline: ['Invio a ', who, ' in attesa'], meta: `${progress} · riparte da solo appena ${v.peerName} è di nuovo in rete`, actions: [['Scarta', () => wave.discardTransfer(v.id)]] };
+      }
+      return {
+        headline: v.peerBack ? [who, ' è di nuovo raggiungibile'] : ['Invio a ', who, ' in pausa'],
+        meta: v.peerBack
+          ? `L'invio di ${what} si era fermato al ${pct(v.progress)}: riprende da lì, senza ricominciare.`
+          : `${pauseReason(v.reason)} · ${progress} · riprende da dove si era fermato`,
+        progress: v.progress,
+        actions: [
+          ['Scarta', () => wave.discardTransfer(v.id)],
+          ['Riprendi', () => wave.resumeTransfer(v.id), 'primary'],
+        ],
+      };
+    }
     case 'preparing':
       return {
         headline: ['Preparazione dell\'invio a ', who, '…'],
@@ -161,14 +192,18 @@ function contentFor(v, card) {
     case 'sending':
       return {
         headline: ['Invio a ', who, '…'],
-        meta: [pct(v.progress), speedText(v.rate), etaText(v.eta)].filter(Boolean).join(' · ') || what,
+        meta: [v.parts ? `Parte ${v.part} di ${v.parts}` : null, pct(v.progress), speedText(v.rate), etaText(v.eta)].filter(Boolean).join(' · ') || what,
         progress: v.progress,
-        actions: [['Annulla', () => wave.cancel(v.id)]],
+        // To a PC a pause keeps what went (Riprendi continues); Annulla drops it.
+        actions:
+          v.transport === 'lan'
+            ? [['Annulla', () => wave.cancel(v.id, true)], ['Pausa', () => wave.cancel(v.id)]]
+            : [['Annulla', () => wave.cancel(v.id, true)]],
       };
     case 'done':
       return v.pairOnly
         ? { headline: ['Abbinato con ', who, '.'], meta: 'Ora vi riconoscete in modo sicuro.', dismiss: true }
-        : { headline: ['Inviato a ', who, '.'], meta: [what, ...finishNotes(v)].join(' · '), dismiss: true };
+        : { headline: ['Inviato a ', who, '.'], meta: [what, ...finishNotes(v)].join(' · '), extra: [skippedBlock(v.skippedList)], dismiss: true };
     case 'declined':
       return {
         headline:

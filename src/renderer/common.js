@@ -114,6 +114,8 @@ function latestByPeer(outgoing) {
 function tileState(t, now = Date.now()) {
   if (!t) return null;
   if (t.status === 'pairing') return { cls: 'is-waiting', text: 'Abbinamento…', tone: 'accent' };
+  if (t.status === 'queued') return { cls: 'is-waiting', text: t.ahead ? `In coda (${t.ahead} prima)` : 'In coda', tone: 'accent' };
+  if (t.status === 'interrupted') return { text: `In pausa · ${Math.floor(t.progress * 100)}%`, tone: 'muted' };
   if (t.status === 'preparing') return { cls: 'is-waiting', text: 'Preparazione…', tone: 'accent' };
   if (t.status === 'waiting') return { cls: 'is-waiting', text: 'In attesa…', tone: 'accent' };
   if (t.status === 'sending') {
@@ -182,6 +184,41 @@ const FAILURE_HINT = {
 function failureHint(reason, detail) {
   const f = FAILURE_HINT[reason] || (AIRDROP_HINT[reason] && (() => AIRDROP_HINT[reason]));
   return f ? f(detail) : null;
+}
+
+// Why a file was left out, in words.
+const SKIP_REASON = {
+  LINK: 'collegamento o cartella di sistema: non seguito',
+  EPERM: 'mancano i permessi per leggerlo',
+  EACCES: 'mancano i permessi per leggerlo',
+  EBUSY: 'aperto in un altro programma',
+  ENOENT: 'non esiste più',
+  UNREADABLE: 'non si riesce a leggerlo',
+  CHANGED: "è cambiato mentre veniva inviato",
+  DEEP: 'troppo in profondità (oltre 32 cartelle)',
+};
+
+// Why a send stopped and waits to be resumed.
+const PAUSE_REASON = {
+  paused: 'Messo in pausa',
+  closed: 'WaveDrop è stato chiuso',
+  UNREACHABLE: 'Il dispositivo non era raggiungibile',
+  ECONNREFUSED: 'Il dispositivo non era raggiungibile',
+  EHOSTUNREACH: 'Il dispositivo non era raggiungibile',
+  ENETUNREACH: 'Il PC era senza rete',
+  ENETDOWN: 'Il PC era senza rete',
+};
+const pauseReason = (r) => PAUSE_REASON[r] || 'La connessione si è interrotta';
+
+// The files left out of a transfer and why, as a short list for a card.
+function skippedBlock(list) {
+  if (!list || !list.length) return null;
+  const box = h('div', { class: 'skipped' }, h('div', { class: 'skipped-title' }, 'Non inviati:'));
+  for (const s of list.slice(0, 5)) {
+    box.append(h('div', { class: 'skipped-row' }, h('b', {}, s.name.split('/').pop()), ` — ${SKIP_REASON[s.reason] || 'non leggibile'}`));
+  }
+  if (list.length > 5) box.append(h('div', { class: 'skipped-row' }, `…e altri ${list.length - 5}`));
+  return box;
 }
 
 // "· verificato ✓", "· 3 saltati": what a finished transfer adds to its line.

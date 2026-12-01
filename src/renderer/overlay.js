@@ -2,8 +2,8 @@
 
 const $ = (sel) => document.querySelector(sel);
 const body = document.body;
-const state = { peers: [], outgoing: [], settings: {}, pending: [] };
-const ACTIVE = ['preparing', 'pairing', 'waiting', 'sending'];
+const state = { peers: [], outgoing: [], settings: {}, pending: [], sharedTo: new Set() };
+const ACTIVE = ['queued', 'preparing', 'pairing', 'waiting', 'sending'];
 
 $('#close').innerHTML = ICONS.close;
 $('#open-settings').innerHTML = ICONS.gear;
@@ -13,19 +13,26 @@ $('#visibility').insertAdjacentHTML('beforeend', ICONS.chevron);
 for (const el of document.querySelectorAll('[data-icon]')) el.innerHTML = ICONS[el.dataset.icon];
 for (const tick of document.querySelectorAll('.tick')) tick.innerHTML = ICONS.check;
 
+// Files picked before a device: they go to every device clicked (multi-share),
+// queued behind whatever that device is already receiving.
+function shareTo(peerId) {
+  wave.send(peerId, state.pending);
+  state.sharedTo.add(peerId);
+  renderPending();
+}
+
 const handlers = {
   activate(peerId) {
-    const active = state.outgoing.find((t) => t.peerId === peerId && ACTIVE.includes(t.status));
-    if (active) return wave.cancel(active.id);
-    if (state.pending.length) {
-      wave.send(peerId, state.pending);
-      setPending([]);
-    } else {
-      wave.pickAndSend(peerId);
-    }
+    if (state.pending.length) return shareTo(peerId);
+    const mine = state.outgoing.filter((t) => t.peerId === peerId);
+    const paused = mine.find((t) => t.status === 'interrupted');
+    if (paused) return wave.resumeTransfer(paused.id);
+    const active = mine.find((t) => ACTIVE.includes(t.status));
+    if (active) return wave.cancel(active.id); // a send to a PC pauses, the rest stop
+    wave.pickAndSend(peerId);
   },
   drop(peerId, paths) {
-    wave.send(peerId, paths);
+    wave.send(peerId, paths); // queued if that device is busy
   },
 };
 
@@ -37,12 +44,31 @@ function render() {
 
 function setPending(paths) {
   state.pending = paths;
+  state.sharedTo = new Set();
+  renderPending();
+}
+
+function renderPending() {
+  const paths = state.pending;
   body.classList.toggle('has-pending', paths.length > 0);
   $('#pending').hidden = paths.length === 0;
-  if (paths.length) {
-    $('#pending-title').textContent = paths.length === 1 ? basename(paths[0]) : `${paths.length} elementi`;
+  if (!paths.length) return;
+  $('#pending-title').textContent = paths.length === 1 ? basename(paths[0]) : `${paths.length} elementi`;
+  const sent = state.sharedTo.size;
+  const sub = $('#pending .pending-text span');
+  if (sub) {
+    sub.textContent = sent
+      ? `Inviato a ${sent} ${sent === 1 ? 'dispositivo' : 'dispositivi'} · tocca un altro dispositivo per inviarlo anche a lui`
+      : 'Scegli uno o più dispositivi: lo ricevono tutti';
   }
+  const others = state.peers.filter((p) => p.transport !== 'airdrop' && !state.sharedTo.has(p.id));
+  $('#pending-all').hidden = others.length < 2 && !(others.length === 1 && sent);
+  $('#pending-all').textContent = sent ? `Invia anche agli altri ${others.length}` : `Invia a tutti (${others.length})`;
 }
+
+$('#pending-all').addEventListener('click', () => {
+  for (const p of state.peers) if (p.transport !== 'airdrop' && !state.sharedTo.has(p.id)) shareTo(p.id);
+});
 
 const CAPTION = {
   everyone: "WaveDrop ti permette di condividere all'istante con le persone nelle vicinanze. Tutto è cifrato end-to-end.",
@@ -177,6 +203,7 @@ document.addEventListener('keydown', (e) => {
 wave.on('peers', (peers) => {
   state.peers = peers;
   render();
+  renderPending();
   renderAirDrop();
 });
 wave.on('outgoing', (outgoing) => {
