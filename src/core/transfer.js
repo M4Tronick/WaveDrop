@@ -20,8 +20,9 @@
 //
 // Sends to one device queue up; parts and resume: see "sending" below. An
 // /Ask may carry rid (this request's resume id), group/part/parts (one part of
-// a big selection: the receiver accepts the group once) and resume (rid seen
-// before: the receiver answers with what it already has).
+// a big selection: the receiver accepts the group once and puts every part in
+// the same folders) and resume (rid seen before: the receiver answers with
+// what it already has).
 //   /m/…                 phone web app and its API (see mobile.js)
 //
 // Every request after pairing is bound to the pinned public keys, so only the
@@ -59,12 +60,18 @@ const PART_BYTES = 4 * 1024 ** 3; // …or of this many bytes, one request each
 const CHUNK_TIMEOUT_MS = 30_000; // a chunk that gets no answer: the link is gone
 const RESUME_KEEP_MS = 7 * 24 * 60 * 60_000; // half-received files wait this long
 const CHECKPOINT_MS = 1000; // how often a transfer in progress notes where it is
-const GROUP_KEEP_MS = 6 * 60 * 60_000; // later parts of an accepted group need no click
 const CHUNK_RETRIES = 4; // attempts after the first, for one chunk
 // Errors worth trying the same chunk again for: the request may not even
 // have reached the other side.
 const RETRY_ERRORS = new Set(['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'TIMEOUT', 'ECONNABORTED', 'ECONNREFUSED', 'UNREACHABLE', 'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN']);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sizeOf = (file) => {
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return -1;
+  }
+};
 // Failures of the link rather than of the transfer: the send waits to resume.
 const LINK_ERRORS = new Set(['UNREACHABLE', 'CONNECTION', 'TIMEOUT', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN', 'ECONNABORTED']);
 const CONNECT_TIMEOUT_MS = 8000; // a LAN device answers in milliseconds; a firewall never
@@ -91,6 +98,13 @@ const outgoingVerified = (t) => {
   const sent = (t.fileCount || 0) - (t.skippedLate || 0);
   return sent > 0 && t.verifiedFiles === sent;
 };
+// File f of the part being sent confirmed by the receiver. A set of indexes in
+// the whole selection, so a file confirmed before an interruption and listed
+// again when the part resumes counts once.
+function markVerified(t, f) {
+  (t.verifiedSet = t.verifiedSet || new Set()).add((t.base || 0) + f);
+  t.verifiedFiles = t.verifiedSet.size;
+}
 const incomingVerified = (e) => e.files.some((f) => !f.skipped) && e.files.every((f) => f.skipped || f.verified);
 
 // Speed over the last few seconds, in bytes per second, from the running
@@ -286,12 +300,14 @@ class TransferService extends EventEmitter {
     this.reserved = new Set();
     this.port = 0;
     this.lanes = new Map(); // device id -> promise of the last job queued for it
-    this.groups = new Map(); // "sender|group" -> { saveDir, topDirs, at }: parts accepted
+    this.groups = new Map(); // "sender|group" -> { saveDir, topDirs, parts, at }: selections accepted
     this.resumeIn = new Map(); // "sender|rid" -> what a broken reception already has
     this.jobsStore = o.jobsStore || null; // { load(), save(list) }: interrupted sends
     this.resumeStore = o.resumeStore || null; // { load(), save(list) }: half receptions
+    this.groupsStore = o.groupsStore || null; // { load(), save(list) }: where parts go
     this._loadJobs();
     this._loadResume();
+    this._loadGroups();
   }
 
   // Prefers a fixed port so phones can bookmark the web app; falls back to any.
@@ -347,6 +363,7 @@ class TransferService extends EventEmitter {
         this._keepForResume(e, true);
       } else if (ACTIVE.has(e.status)) this.cancelIncoming(e.id);
     }
+    this._saveGroups(true);
     this.mobile?.stop();
     this.server?.close();
     agent.destroy();
@@ -615,11 +632,22 @@ class TransferService extends EventEmitter {
     };
     this.incoming.set(entry.id, entry);
 
+    // The sender may be back before we noticed it had gone (it tries again
+    // within seconds, our idle timeout is a minute): the old reception stops
+    // here and hands over what it has, rather than both writing the same files.
+    if (rid) {
+      for (const old of [...this.incoming.values()]) {
+        if (old !== entry && old.rid === rid && old.contact.id === contact.id) await this._handOver(old);
+      }
+    }
+
     // A send that broke off: take back what we kept, no question asked (the
     // user accepted it the first time).
     const kept = rid && r.resume ? this.resumeIn.get(`${contact.id}|${rid}`) : null;
     const resumed = kept && (await this._restore(entry, kept));
-    const accepted = group ? this.groups.get(`${contact.id}|${group}`) : null;
+    const groupKey = group ? `${contact.id}|${group}` : null;
+    const known = groupKey ? this.groups.get(groupKey) : null;
+    const accepted = known && known.parts === parts && Date.now() - known.at < RESUME_KEEP_MS ? known : null;
 
     let decision;
     if (resumed) {
@@ -627,8 +655,9 @@ class TransferService extends EventEmitter {
       entry.resumed = true;
       decision = { accept: true, saveDir: entry.saveDir };
       this.emit('incoming:new', entry);
-    } else if (accepted && Date.now() - accepted.at < GROUP_KEEP_MS) {
-      // A later part of a selection already accepted: same place, same folders.
+    } else if (accepted) {
+      // A part of a selection already accepted: same place, same folders,
+      // even after a restart of this PC or hours later.
       entry.auto = true;
       entry.topDirs = accepted.topDirs;
       decision = { accept: true, saveDir: accepted.saveDir };
@@ -664,7 +693,7 @@ class TransferService extends EventEmitter {
     }
     if (decision.accept && !res.destroyed) {
       entry.saveDir = decision.saveDir;
-      if (group) this.groups.set(`${contact.id}|${group}`, { saveDir: entry.saveDir, topDirs: entry.topDirs, at: Date.now() });
+      if (groupKey) this._joinGroup(groupKey, entry);
       if (resumed) this._forgetResume(`${contact.id}|${rid}`);
       const answer = { accepted: true, session: entry.id, token: entry.token, skip: 1, window: WINDOW };
       if (resumed) {
@@ -695,10 +724,12 @@ class TransferService extends EventEmitter {
     if (parts.length > 1) {
       // Each received folder gets its own unique top-level name, so a second
       // "Foto" folder becomes "Foto (1)" instead of merging into the first.
+      // The parts of one big selection share these names (see _joinGroup).
       let top = entry.topDirs.get(parts[0]);
       if (!top) {
         top = uniquePath(path.join(saveDir, parts[0]), this.reserved);
         entry.topDirs.set(parts[0], top);
+        if (entry.group) this._saveGroups();
       }
       target = path.join(top, ...parts.slice(1));
     } else {
@@ -716,7 +747,12 @@ class TransferService extends EventEmitter {
   // file and hashed as they go, so the whole-file check needs no second pass.
   async _chunk(req, res, q) {
     const entry = this.incoming.get(q.get('s'));
-    if (!entry) return reply(res, 401);
+    if (!entry) {
+      // Not a session of this run (WaveDrop restarted since): the sender
+      // resumes with a new /Ask, which finds what was kept.
+      req.resume();
+      return reply(res, 401, { reason: 'session' });
+    }
     if (entry.status === 'done') {
       // A copy sent again after its answer got lost, when everything had
       // already arrived (the other chunks finished the job): all is well.
@@ -825,6 +861,9 @@ class TransferService extends EventEmitter {
         if (!file.hash) file.hash = crypto.createHash('sha256');
       }
       await file.fh.write(plain, 0, plain.length, c * P.CHUNK_SIZE);
+      // Stopped while we wrote (WaveDrop closing, another reception taking
+      // over): what was kept says where we are, so nothing moves past it.
+      if (entry.status !== 'receiving') return { status: 410, body: { reason: entry.status } };
       file.hash.update(plain);
     } catch (err) {
       const space = err.code === 'ENOSPC';
@@ -870,6 +909,7 @@ class TransferService extends EventEmitter {
       }
       file.verified = true;
     }
+    if (entry.status !== 'receiving') return { status: 410, body: { reason: entry.status } }; // see above
     await fsp.rename(file.part, file.dest);
     this.reserved.delete(file.dest);
     file.done = true;
@@ -914,8 +954,22 @@ class TransferService extends EventEmitter {
     if (!entry || q.get('t') !== entry.token) return reply(res, 401);
     // The sender stopped mid-way: keep what arrived, it may resume.
     if (entry.status === 'receiving' && entry.rid && q.get('discard') !== '1') this._interruptIncoming(entry, `${entry.contact.name} ha messo in pausa l'invio`);
-    else this._abortIncoming(entry, 'cancelled');
+    else {
+      this._abortIncoming(entry, 'cancelled');
+      if (q.get('discard') === '1') this._forgetGroup(entry); // given up for good: no more parts
+    }
     reply(res, 200, { ok: true });
+  }
+
+  // An older reception of the same request (see _ask) stops and keeps what it
+  // has, as if the link had dropped just now.
+  async _handOver(old) {
+    if (old.decide) return old.decide({ accept: false, reason: 'aborted' });
+    if (old.status !== 'receiving') return;
+    // Let a write already under way finish, so what is kept matches the disk.
+    for (let i = 0; i < 200 && old.files.some((f) => f.flushing); i++) await sleep(10);
+    old.handedOver = true;
+    this._interruptIncoming(old, 'La connessione si è interrotta');
   }
 
   _touchIdle(entry) {
@@ -978,17 +1032,31 @@ class TransferService extends EventEmitter {
         entry.received += f.size;
         continue;
       }
+      if (s.part && s.dest && !fs.existsSync(s.part) && sizeOf(s.dest) === f.size) {
+        // It was finished after this was noted (WaveDrop went off just then):
+        // the file is in place under the name this reception chose for it.
+        // Checked too: a part becomes the file only once its SHA-256 matched
+        // the sender's, and senders that resume (rid) always send it.
+        Object.assign(f, { done: true, verified: true, dest: s.dest });
+        entry.paths.push(s.dest);
+        entry.received += f.size;
+        continue;
+      }
       if (!s.part || !s.next || !fs.existsSync(s.part)) {
         if (s.part) await fsp.rm(s.part, { force: true }).catch(() => {});
+        if (s.dest) this.reserved.delete(s.dest); // it starts again under its own name, not "name (1)"
         continue;
       }
       // Keep the whole chunks that arrived; their SHA-256 is rebuilt from disk
-      // so the check at the end still covers the entire file.
+      // so the check at the end still covers the entire file. The last chunk
+      // always comes again, even when it had arrived: it brings the sender's
+      // SHA-256 and closes the file (a file of exactly so many MiB would
+      // otherwise wait for it forever).
       const keep = Math.min(s.next * P.CHUNK_SIZE, f.size);
       const fh = await fsp.open(s.part, 'r+');
       try {
         const have = (await fh.stat()).size;
-        const next = Math.min(s.next, Math.floor(have / P.CHUNK_SIZE));
+        const next = Math.min(s.next, Math.floor(have / P.CHUNK_SIZE), P.chunkCount(f.size) - 1);
         const bytes = Math.min(next * P.CHUNK_SIZE, keep);
         await fh.truncate(bytes);
         const hash = crypto.createHash('sha256');
@@ -1011,6 +1079,46 @@ class TransferService extends EventEmitter {
 
   _forgetResume(key) {
     if (this.resumeIn.delete(key)) this._saveResume();
+  }
+
+  // ───────────── parts of one selection ─────────────
+  // A big selection arrives in parts, one request each. All of them go in the
+  // same place and the same folders, a faithful copy of what was sent: the
+  // first part's "Foto" is where the second part's "Foto/…" files go, never
+  // "Foto (1)". Kept on disk, so it holds after a restart of this PC (an
+  // update, say) or a send that waits hours to resume.
+
+  _joinGroup(key, entry) {
+    const g = this.groups.get(key);
+    if (g && g.saveDir === entry.saveDir) {
+      // A resumed part brings back the folders it knew: one map for them all.
+      if (entry.topDirs !== g.topDirs) {
+        for (const [name, top] of entry.topDirs) if (!g.topDirs.has(name)) g.topDirs.set(name, top);
+        entry.topDirs = g.topDirs;
+      }
+      g.at = Date.now();
+    } else {
+      this.groups.set(key, { key, saveDir: entry.saveDir, topDirs: entry.topDirs, parts: entry.parts, at: Date.now() });
+    }
+    this._saveGroups();
+  }
+
+  _forgetGroup(entry) {
+    if (entry.group && this.groups.delete(`${entry.contact.id}|${entry.group}`)) this._saveGroups();
+  }
+
+  _loadGroups() {
+    for (const g of (this.groupsStore && this.groupsStore.load()) || []) {
+      if (!g || !g.key || typeof g.saveDir !== 'string' || Date.now() - g.at > RESUME_KEEP_MS) continue;
+      this.groups.set(g.key, { key: g.key, saveDir: g.saveDir, topDirs: new Map(Array.isArray(g.topDirs) ? g.topDirs : []), parts: g.parts, at: g.at });
+    }
+  }
+
+  _saveGroups(sync = false) {
+    if (!this.groupsStore) return;
+    const list = [...this.groups.values()].map((g) => ({ ...g, topDirs: [...g.topDirs] }));
+    if (sync && this.groupsStore.saveSync) this.groupsStore.saveSync(list);
+    else this.groupsStore.save(list);
   }
 
   /** The user gives up a reception that was waiting to resume: its half files go. */
@@ -1079,7 +1187,9 @@ class TransferService extends EventEmitter {
 
   cancelIncoming(id) {
     const entry = this.incoming.get(id);
-    if (entry) this._abortIncoming(entry, 'cancelled-local');
+    if (!entry) return;
+    this._abortIncoming(entry, 'cancelled-local');
+    if (!this.stopping) this._forgetGroup(entry); // the user stopped it: no more parts
   }
 
   isReceivedPath(p) {
@@ -1115,6 +1225,7 @@ class TransferService extends EventEmitter {
       return;
     }
     if (entry.status !== 'done') this._discardPartials(entry);
+    else if (entry.part === entry.parts - 1) this._forgetGroup(entry); // the whole selection is here
     for (const top of entry.topDirs.values()) this.reserved.delete(top);
     this.onFinished({
       direction: 'in',
@@ -1418,6 +1529,7 @@ class TransferService extends EventEmitter {
         files: t.files ? t.files.map(({ abs, name, size, mtimeMs }) => ({ abs, name, size, mtimeMs })) : null,
         parts: t.parts || null,
         partIndex: t.partIndex || 0,
+        verifiedList: t.verifiedSet ? [...t.verifiedSet] : [],
         total: t.total,
         sent: t.sent,
         summary: t.summary,
@@ -1434,9 +1546,12 @@ class TransferService extends EventEmitter {
   _loadJobs() {
     for (const j of (this.jobsStore && this.jobsStore.load()) || []) {
       if (!j || !j.id || !j.peerId) continue;
+      const verifiedSet = new Set(Array.isArray(j.verifiedList) ? j.verifiedList : []);
       this.outgoing.set(j.id, {
         ...j,
         files: j.files,
+        verifiedSet,
+        verifiedFiles: verifiedSet.size,
         status: 'interrupted',
         peer: {},
         abort: new AbortController(),
@@ -1509,6 +1624,7 @@ class TransferService extends EventEmitter {
     t.window = Math.min(t.lanes.window, Math.max(1, Number(opened.answer.window) || 1)); // what it buffers per file
     // What went before this part, and what the receiver already has of it.
     t.sent = t.files.slice(0, from).reduce((n, f) => n + f.size, 0);
+    t.base = from; // this part's first file in the whole selection
     if (!files.length) return;
 
     t.status = 'sending';
@@ -1562,7 +1678,7 @@ class TransferService extends EventEmitter {
     files.forEach((file, f) => {
       if (done.has(f)) {
         t.sent += file.size;
-        if (verified.has(f)) t.verifiedFiles = (t.verifiedFiles || 0) + 1;
+        if (verified.has(f)) markVerified(t, f);
         return;
       }
       const start = Math.max(0, Math.min(Number(from.get(f)) || 0, P.chunkCount(file.size) - 1));
@@ -1617,6 +1733,7 @@ class TransferService extends EventEmitter {
       const hm = encodeURIComponent(P.b64(P.mac(key, P.lv('wd-skip', session, String(f)))));
       const r = await call(peer, 'POST', `/Chunk?s=${encodeURIComponent(session)}&f=${f}&skip=1&hm=${hm}`, { body: Buffer.alloc(0), signal: t.abort.signal });
       if (r.status === 410) throw codeError('REMOTE_CANCELLED');
+      if (r.status === 401) throw codeError('CONNECTION'); // restarted over there (see _sendFile)
       if (r.status !== 200) throw err;
       t.skipped = t.skipped || [];
       t.skipped.push({ name: file.name, reason: err.code });
@@ -1681,13 +1798,17 @@ class TransferService extends EventEmitter {
           const r = await this._postChunk(peer, t, route, sealed);
           // 410: the reception is over; if it broke on their side it can resume.
           if (r.status === 410) throw codeError(r.body.reason === 'interrupted' || r.body.reason === 'failed' ? 'CONNECTION' : 'REMOTE_CANCELLED');
+          // 401: they no longer know this session, because WaveDrop restarted
+          // over there (an update, a crash) while we were retrying. Resume: the
+          // new /Ask finds what they kept on disk.
+          if (r.status === 401) throw codeError('CONNECTION');
           if (r.status === 507) throw codeError('NO_SPACE');
           if (r.status === 422) throw fail('VERIFY_MISMATCH');
           if (r.status === 500 && r.body.reason === 'write') throw fail('REMOTE_WRITE');
           if (r.status !== 200) throw codeError(`HTTP_${r.status}`);
           if (last && typeof r.body.sha256 === 'string') {
             if (r.body.sha256 !== digest) throw fail('VERIFY_MISMATCH');
-            t.verifiedFiles = (t.verifiedFiles || 0) + 1;
+            markVerified(t, f);
           }
           t.sent += len;
           this._out(t);

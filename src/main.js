@@ -152,6 +152,7 @@ async function init() {
     },
     jobsStore: listStore(path.join(userData, 'jobs.json')), // interrupted sends
     resumeStore: listStore(path.join(userData, 'resume.json')), // half receptions
+    groupsStore: listStore(path.join(userData, 'groups.json')), // where the parts of a big selection go
     hello: () => discovery.hello(),
     avatarFile: () => (settings.get('avatar') ? avatarFile() : null),
     thumbnail: makeThumbnail,

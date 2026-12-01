@@ -81,6 +81,36 @@ test('a send cut off because the other PC went away resumes by itself when it is
   b.service.stop();
 });
 
+test('a retry that comes before the receiver noticed the drop carries on with the same file', { timeout: 60_000 }, async () => {
+  const env = await pairedNodes();
+  const file = bigFile(path.join(env.root, 'src'), 'archivio.zip', 24);
+  // From chunk 8 on, the link is down: every chunk is cut off until the
+  // sender gives up and waits to try again by itself (a few seconds later).
+  let cut = true;
+  const chunk = env.b.service._chunk.bind(env.b.service);
+  env.b.service._chunk = (req, res, q) => {
+    if (cut && Number(q.get('c')) >= 8) return res.socket.destroy();
+    return chunk(req, res, q);
+  };
+  env.a.service.findPeer = () => env.peerOf(env.b);
+  env.a.service.on('outgoing:update', (t) => t.status === 'interrupted' && (cut = false));
+  const id = await env.a.service.send(env.peerOf(env.b), { paths: [file] });
+  const t = env.a.service.outgoing.get(id);
+  assert.equal(t.status, 'interrupted');
+  const [first] = [...env.b.service.incoming.values()];
+  assert.equal(first.status, 'receiving', 'the receiver has not noticed yet (its timeout is a minute)');
+
+  for (let i = 0; i < 1000 && t.status !== 'done'; i++) await sleep(20);
+  assert.equal(t.status, 'done', t.reason);
+  assert.equal(env.a.service.viewOutgoing(t).verified, true);
+  assert.ok(first.handedOver && first.status === 'interrupted', 'the old reception stepped aside');
+  await sleep(100);
+  assert.deepEqual(fs.readdirSync(env.b.saveDir), ['archivio.zip'], 'no "archivio (1).zip"');
+  assert.equal(sha(fs.readFileSync(path.join(env.b.saveDir, 'archivio.zip'))), sha(fs.readFileSync(file)));
+  assert.equal(env.b.service.resumeIn.size, 0, 'nothing left waiting to resume');
+  env.stop();
+});
+
 test('a pause asked by the user does not resume by itself', async () => {
   const env = await pairedNodes();
   const file = bigFile(path.join(env.root, 'src'), 'pausa.bin', 96);

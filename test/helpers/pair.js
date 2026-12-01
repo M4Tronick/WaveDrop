@@ -15,7 +15,7 @@ function memoryStore(initial = []) {
   return { load: () => data, save: (list) => (data = JSON.parse(JSON.stringify(list))) };
 }
 
-async function makeNode(name, root, { dir: existing, stores = {}, parallel } = {}) {
+async function makeNode(name, root, { dir: existing, stores = {}, parallel, port = 0 } = {}) {
   const dir = existing || fs.mkdtempSync(path.join(root, `${name}-`));
   const saveDir = path.join(dir, 'Ricevuti');
   const identity = loadIdentity(dir);
@@ -35,8 +35,9 @@ async function makeNode(name, root, { dir: existing, stores = {}, parallel } = {
     parallel: parallel ? () => parallel : undefined,
     jobsStore: stores.jobs,
     resumeStore: stores.resume,
+    groupsStore: stores.groups,
   });
-  await service.start(0);
+  await service.start(port);
   return { name, dir, saveDir, identity, contacts, service, finished };
 }
 
