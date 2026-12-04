@@ -13,8 +13,8 @@ android {
         applicationId = "app.wavedrop.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = (findProperty("wdVersionCode") as String?)?.toInt() ?: 10
-        versionName = (findProperty("wdVersionName") as String?) ?: "1.2.2"
+        versionCode = (findProperty("wdVersionCode") as String?)?.toInt() ?: 11
+        versionName = (findProperty("wdVersionName") as String?) ?: "1.3.0"
     }
 
     buildTypes {

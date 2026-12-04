@@ -157,7 +157,7 @@ enum About {
         return false
     }
 
-    static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.2" }
+    static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.0" }
 
     struct Credit { let name, by, what: String; let url: URL }
     static let credits = [
