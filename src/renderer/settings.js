@@ -9,10 +9,11 @@ Object.assign(ICONS, {
   people: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c1-3.5 3.6-5.5 6.5-5.5s5.5 2 6.5 5.5"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14.8c1.8.8 3 2.6 3.6 5.2"/></svg>',
   info: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.01"/></svg>',
   clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+  cloud: '<svg viewBox="0 0 24 24"><path d="M7 18.5h10.5a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.3 9.6 4.5 4.5 0 0 0 7 18.5z"/></svg>',
 });
 for (const el of $$('[data-icon]')) el.innerHTML = ICONS[el.dataset.icon];
 
-const model = { settings: {}, contacts: [], history: [], peers: [] };
+const model = { settings: {}, contacts: [], history: [], peers: [], account: null };
 const rtf = new Intl.RelativeTimeFormat('it', { numeric: 'auto' });
 const dtf = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 
@@ -188,6 +189,8 @@ function contactRow(c) {
   remove.addEventListener('click', () => {
     if (confirm(`Dimenticare ${c.nickname || c.name}? Al prossimo invio servirà di nuovo il codice.`)) wave.removeContact(c.id);
   });
+  // The PCs of your account: trusted by being yours; managed under Account.
+  const mine = c.mine ? h('button', { class: 'btn small', title: 'Un tuo PC, collegato allo stesso account', onclick: () => showSection('account') }, 'Il tuo PC') : null;
   return h(
     'div',
     { class: 'row contact' },
@@ -199,13 +202,13 @@ function contactRow(c) {
       h(
         'div',
         { class: 'sub' },
-        `${PLATFORM_LABEL[c.platform] || 'Dispositivo'} · codice `,
+        `${PLATFORM_LABEL[c.platform] || 'Dispositivo'}${c.host ? ` ${c.host}` : ''} · codice `,
         h('span', { class: 'code' }, c.safety),
         ` · visto ${ago(c.lastSeen)}`,
       ),
     ),
-    h('label', { class: 'trust-label', title: 'Accetta i suoi file senza chiedere' }, 'Attendibile', trust),
-    remove,
+    mine || h('label', { class: 'trust-label', title: 'Accetta i suoi file senza chiedere' }, 'Attendibile', trust),
+    mine ? null : remove,
   );
 }
 
@@ -239,6 +242,74 @@ function renderNearby(peers) {
   );
   $('#nearby-empty').hidden = strangers.length > 0;
 }
+
+// ───────── account ─────────
+
+const ACCOUNT_ERROR = {
+  OFFLINE: 'Nessuna connessione a Google: riprova quando sei in rete.',
+  DENIED: 'Accesso annullato su Google.',
+  DRIVE_SCOPE: 'Manca il permesso per Google Drive: riprova e, nella pagina di Google, spunta la casella sui dati di configurazione in Google Drive (o «Seleziona tutto»).',
+  TIMEOUT: "L'accesso non è stato completato in tempo: riprova.",
+  REVOKED: "L'accesso a Google non vale più: accedi di nuovo.",
+  REMOVED: "Questo PC è stato tolto dall'account da un altro dei tuoi dispositivi.",
+  DRIVE: 'Google Drive non ha risposto come previsto: riprova più tardi.',
+  GOOGLE: 'Google non ha accettato la richiesta: riprova più tardi.',
+  NOT_CONFIGURED: "Questa versione di WaveDrop non ha l'accesso con Google configurato.",
+};
+const accountError = (code) => (code ? ACCOUNT_ERROR[code] || ACCOUNT_ERROR.GOOGLE : '');
+
+let accountTick = null;
+
+function renderAccount(a) {
+  model.account = a;
+  clearTimeout(accountTick);
+  if (!a) return;
+  const signing = a.status === 'signing';
+  $('#account-unavailable').hidden = a.configured;
+  $('#account-off').hidden = !a.configured || a.signedIn || signing;
+  $('#account-signing').hidden = !signing;
+  $('#account-on').hidden = !a.signedIn || signing;
+  $('#account-off-hint').textContent = accountError(a.error) || 'Accedi con lo stesso account Google su ogni tuo PC.';
+  $('.me-sub').textContent = a.signedIn && a.user ? a.user.email : 'WaveDrop';
+  if (!a.signedIn) return;
+
+  const user = a.user || {};
+  paintAvatar($('#account-ava'), { name: user.name || user.email || '?', color: 4 });
+  $('#account-name').textContent = user.name || user.email || 'Account Google';
+  $('#account-email').textContent = user.name ? user.email : '';
+  $('#account-sync-state').textContent =
+    a.status === 'syncing' ? 'In corso…' : accountError(a.error) || (a.lastSync ? `Ultima: ${ago(a.lastSync)}` : 'Non ancora sincronizzato');
+  $('#account-sync').disabled = a.status === 'syncing';
+
+  const online = new Set(model.peers.map((p) => p.id));
+  $('#account-devices').replaceChildren(
+    ...a.devices.map((d) => {
+      const ava = h('div', { class: 'ava' });
+      paintAvatar(ava, { name: d.host || d.name, color: d.isThis ? 4 : 2 });
+      const where = d.isThis ? 'questo PC' : online.has(d.id) ? 'nelle vicinanze' : d.updated ? `aggiornato ${ago(d.updated)}` : '';
+      const remove = d.isThis ? null : h('button', { class: 'btn small danger', onclick: () => wave.accountRemoveDevice(d.id) }, 'Togli');
+      return h(
+        'div',
+        { class: 'row contact' },
+        ava,
+        h(
+          'div',
+          { class: 'grow' },
+          h('div', { class: 'title' }, d.host || d.name),
+          h('div', { class: 'sub' }, [PLATFORM_LABEL[d.platform] || 'PC', where].filter(Boolean).join(' · ')),
+        ),
+        remove,
+      );
+    }),
+  );
+  accountTick = setTimeout(() => renderAccount(model.account), 30_000); // keeps "x minuti fa" true
+}
+
+$('#account-sign-in').addEventListener('click', () => wave.accountSignIn());
+$('#account-cancel').addEventListener('click', () => wave.accountCancel());
+$('#account-sign-out').addEventListener('click', () => wave.accountSignOut());
+$('#account-sync').addEventListener('click', () => wave.accountSync());
+wave.on('account', renderAccount);
 
 // ───────── phone ─────────
 
@@ -371,6 +442,7 @@ wave.on('peers', (peers) => {
   // Online dots in the contact list follow the peer list.
   const online = new Set(peers.map((p) => p.id));
   renderContacts(model.contacts.map((c) => ({ ...c, online: online.has(c.id) })));
+  renderAccount(model.account);
 });
 
 wave.getSettings().then((data) => {
@@ -380,5 +452,6 @@ wave.getSettings().then((data) => {
   renderNearby(data.peers);
   renderAbout(data.about);
   renderUpdate(data.update);
+  renderAccount(data.account);
   showSection(location.hash.slice(1) || 'profilo');
 });

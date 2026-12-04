@@ -44,6 +44,22 @@ In **Impostazioni → Contatti** puoi:
 - rimuoverlo;
 - abbinare un dispositivo vicino senza inviargli nulla.
 
+Il **clic destro** su un dispositivo nella finestra di WaveDrop apre le altre opzioni: invia file, una cartella o gli appunti, rendilo attendibile, dimenticalo.
+
+### Account (lo stesso profilo su più PC)
+In **Impostazioni → Account** accedi con Google su ogni tuo PC:
+- **nome, foto e colore** sono gli stessi su tutti;
+- anche le **impostazioni** (tema, notifiche, ricezione, ripresa automatica…). Restano di ogni PC la cartella di salvataggio, l'avvio all'accesso, il Bluetooth e la scorciatoia;
+- i **contatti abbinati** su un PC valgono sugli altri: niente codice da rifare. I telefoni collegati con il QR restano del PC a cui li hai collegati;
+- i tuoi PC si riconoscono tra loro (*Il tuo PC*) e si mandano file **senza chiedere conferma**;
+- chi ha abbinato uno dei tuoi PC riconosce anche gli altri, **senza codice**. Basta che quel PC gli abbia mandato o ricevuto qualcosa con WaveDrop 1.3 o successivo.
+
+Entrando in un account che esiste già, un PC prende il profilo e le impostazioni dell'account, e aggiunge i suoi contatti a quelli di tutti. Quando la stessa cosa cambia su due PC, vale la modifica più recente. **Esci** toglie il PC dall'account (profilo e contatti restano com'erano). **Togli** accanto a un altro PC lo fa uscire alla sua prossima sincronizzazione.
+
+I dati dell'account stanno nella cartella nascosta di Google Drive riservata alle app (`appDataFolder`): WaveDrop non vede i tuoi file, e i file che invii non passano mai da Google. Dettagli in [PRIVACY.md](PRIVACY.md).
+
+Su Google, nella pagina dei permessi, spunta la casella sui **dati di configurazione in Google Drive**: senza, l'account non può funzionare.
+
 ### Telefono (iPhone e Android)
 1. Sul PC apri **Collega telefono** (dall'overlay o da Impostazioni → Telefono).
 2. Nell'app WaveDrop tocca **Scansiona il codice QR**. Senza app: inquadra il QR con la fotocamera e tocca **Collega** nella pagina che si apre.
@@ -71,6 +87,7 @@ Come con il PC, tutto è cifrato end-to-end e il QR garantisce che le chiavi sia
 
 ### Impostazioni
 - **Profilo:** foto o iniziali colorate, nome, codice di sicurezza.
+- **Account:** accesso con Google per avere lo stesso profilo su più PC (vedi sopra).
 - **Ricezione:**
   - visibilità: *Tutti*, *Solo contatti* (gli estranei non ti vedono nemmeno), *Nessuno*;
   - cartella di salvataggio fissa, oppure *Chiedi ogni volta*;
@@ -132,6 +149,14 @@ npm test             # test dell'adattatore AirDrop sugli output di esempio (tes
 node scripts/make-vectors.js > android/app/src/test/resources/vectors.json   # vettori di test per le app native
 ```
 
+**Accesso con Google.** Serve un client OAuth, una volta sola:
+1. su [console.cloud.google.com](https://console.cloud.google.com) crea un progetto e abilita la **Google Drive API**;
+2. in *Schermata consenso OAuth* scegli *Esterno*, aggiungi gli ambiti `openid`, `email`, `profile` e `.../auth/drive.appdata` (tutti non sensibili), poi **Pubblica l'app**. In stato *Test* Google fa scadere l'accesso dopo 7 giorni;
+3. in *Credenziali → Crea credenziali → ID client OAuth* scegli **App desktop** e scarica il JSON;
+4. salvalo come `google-oauth.json` nella cartella del progetto. È in `.gitignore`, `npm start` lo legge da lì e `npm run dist` lo mette nell'app.
+
+In alternativa puoi usare le variabili `WAVEDROP_GOOGLE_CLIENT_ID` e `WAVEDROP_GOOGLE_CLIENT_SECRET`. Senza client, la sezione Account dice che l'accesso non è configurato e il resto funziona come sempre.
+
 App Android (JDK 17+ e Android SDK; in `android/local.properties` il percorso dell'SDK):
 ```bash
 cd android && ./gradlew testDebugUnitTest assembleRelease
@@ -150,6 +175,10 @@ AirDrop usa Bluetooth LE per farsi trovare, una rete Wi-Fi diretta tra dispositi
   - su Windows, anche un segnale **Bluetooth LE** con l'indirizzo di rete (`native/ble-helper.cs`, `src/core/ble.js`). Così i PC si trovano anche sulle reti che bloccano la ricerca normale, e quelli più vicini compaiono per primi.
 - **Identità:** ogni dispositivo ha una coppia di chiavi X25519. Su Windows la chiave privata è protetta da DPAPI.
 - **Primo contatto:** CPace, un PAKE su ristretto255, con il codice a 6 cifre. Per i telefoni il QR contiene un segreto monouso e la chiave pubblica del PC.
+- **Account** (`src/core/account.js`, `src/core/google.js`, `src/core/account-trust.js`):
+  - accesso OAuth per app installate: browser di sistema, ritorno su 127.0.0.1 e PKCE. Il token è protetto da DPAPI, come la chiave privata;
+  - nella cartella dell'app su Drive ogni PC scrive solo il proprio `device-<id>.json`, con ogni valore datato. Ognuno legge quelli degli altri e tiene, chiave per chiave, il più recente: due PC che sincronizzano insieme non si annullano mai a vicenda;
+  - `account-key.json` contiene una chiave Ed25519 dell'account, che firma la chiave pubblica di ogni PC. Il certificato viaggia negli annunci e nelle richieste. Chi conosce l'account di un tuo PC, perché l'ha ricevuto dentro una richiesta o una risposta cifrata, accetta gli altri con un certificato valido. Senza la chiave dell'account non si può fabbricare un certificato, e uno copiato non serve a niente: tutto è cifrato verso la chiave che il certificato nomina.
 - **Trasferimenti** (`src/core/transfer.js`, `src/shared/protocol.js`):
   - richiesta cifrata (`/Ask`), legata alle chiavi dei due contatti;
   - risposta con una chiave effimera, che dà forward secrecy;

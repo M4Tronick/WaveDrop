@@ -16,6 +16,7 @@ const CHANNELS = new Set([
   'phone:paired',
   'settings:section',
   'update',
+  'account',
 ]);
 const invoke = (channel) => (...args) => ipcRenderer.invoke(channel, ...args);
 
@@ -66,6 +67,11 @@ contextBridge.exposeInMainWorld('wave', {
   openSettings: invoke('open-settings'),
   checkUpdate: invoke('update:check'),
   installUpdate: invoke('update:install'),
+  accountSignIn: invoke('account:sign-in'),
+  accountCancel: invoke('account:cancel'),
+  accountSignOut: invoke('account:sign-out'),
+  accountSync: invoke('account:sync'),
+  accountRemoveDevice: invoke('account:remove-device'),
 
   // windows
   openOverlay: () => ipcRenderer.send('overlay:open'),

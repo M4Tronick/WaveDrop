@@ -3,6 +3,10 @@ node_modules/
 dist/
 src/web/app.bundle.js
 
+# Client OAuth di Google per «Accedi con Google» (vedi src/core/google.js)
+google-oauth.json
+client_secret_*.json
+
 # Android
 android/.gradle/
 android/.kotlin/

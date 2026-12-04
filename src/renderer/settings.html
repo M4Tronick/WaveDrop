@@ -17,6 +17,7 @@
       </div>
     </div>
     <button data-section="profilo"><span class="ico" style="--c:#8e8e93" data-icon="person"></span>Profilo</button>
+    <button data-section="account"><span class="ico" style="--c:#5ac8fa" data-icon="cloud"></span>Account</button>
     <button data-section="ricezione"><span class="ico" style="--c:#0a84ff" data-icon="download"></span>Ricezione</button>
     <button data-section="contatti"><span class="ico" style="--c:#34c759" data-icon="people"></span>Contatti</button>
     <button data-section="telefono"><span class="ico" style="--c:#ff9f0a" data-icon="phone"></span>Telefono</button>
@@ -42,6 +43,32 @@
         <div class="row"><span class="grow">Colore delle iniziali</span><div class="swatches" id="swatches"></div></div>
       </div>
       <p class="note">Il nome, la foto e il colore sono ciò che vedono gli altri dispositivi nelle vicinanze. Con la visibilità «Solo contatti» li vedono solo i dispositivi abbinati.</p>
+    </section>
+
+    <!-- ACCOUNT -->
+    <section data-section="account">
+      <h1>Account</h1>
+      <p class="note top">Con un account Google usi lo stesso profilo su tutti i tuoi PC: nome, foto, colore, impostazioni e contatti abbinati sono uguali ovunque. I tuoi PC si riconoscono tra loro e si scambiano file senza chiedere, e chi ha abbinato uno dei tuoi PC riconosce anche gli altri, senza codice.</p>
+      <div id="account-unavailable" class="empty" hidden>Questa versione di WaveDrop non ha l'accesso con Google configurato.</div>
+      <div id="account-off" hidden>
+        <div class="group">
+          <div class="row"><span class="grow">Non hai fatto l'accesso su questo PC<span class="hint" id="account-off-hint"></span></span><button class="btn primary" id="account-sign-in">Accedi con Google</button></div>
+        </div>
+      </div>
+      <div id="account-signing" hidden>
+        <div class="group">
+          <div class="row"><span class="grow">Completa l'accesso nel browser che si è aperto…<span class="hint">Scegli l'account Google e, se Google mostra delle caselle, spunta quella sui dati di configurazione in Google Drive: senza, l'account non funziona.</span></span><button class="btn" id="account-cancel">Annulla</button></div>
+        </div>
+      </div>
+      <div id="account-on" hidden>
+        <div class="group">
+          <div class="row contact"><div class="ava" id="account-ava"></div><span class="grow"><span class="title" id="account-name"></span><span class="sub" id="account-email"></span></span><button class="btn" id="account-sign-out">Esci</button></div>
+          <div class="row"><span class="grow">Sincronizzazione<span class="hint" id="account-sync-state"></span></span><button class="btn" id="account-sync">Sincronizza ora</button></div>
+        </div>
+        <h2>I tuoi PC</h2>
+        <div class="group" id="account-devices"></div>
+        <p class="note">Ogni PC tiene la sua cartella di salvataggio, l'avvio all'accesso, il Bluetooth e la scorciatoia. I dati dell'account stanno in una cartella nascosta del tuo Google Drive riservata a WaveDrop: WaveDrop non vede i tuoi file, e i file che invii non passano mai da Google.</p>
+      </div>
     </section>
 
     <!-- RICEZIONE -->

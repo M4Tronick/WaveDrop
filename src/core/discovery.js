@@ -13,6 +13,7 @@ const dgram = require('dgram');
 const os = require('os');
 const { EventEmitter } = require('events');
 const P = require('../shared/protocol');
+const { acctOf, vouch, adopt } = require('./account-trust');
 
 const GROUP = '239.255.42.99';
 const PORT = 47474;
@@ -113,6 +114,9 @@ class Discovery extends EventEmitter {
       port: self.port,
       av: self.avatar,
       c: self.color,
+      // Signed in to a WaveDrop account: who already trusts another of its
+      // PCs recognises this one too (see account-trust.js).
+      ...(self.acct ? { ac: self.acct.ac, ce: self.acct.ce } : {}),
     };
   }
 
@@ -175,6 +179,15 @@ class Discovery extends EventEmitter {
       };
     }
     if (peer.id === this.describeSelf().id) return;
+    const acct = !peer.hidden && acctOf(m);
+    if (acct && !this.contacts.get(peer.id)) {
+      // Another PC of an account we know: a contact already, no code needed.
+      const sibling = vouch(this.contacts, { id: peer.id, pk: peer.pk, ...acct });
+      if (sibling) {
+        adopt(this.contacts, { id: peer.id, pk: peer.pk, ...acct }, sibling, peer);
+        this.emit('contacts');
+      }
+    }
 
     const now = Date.now();
     const prev = this.peers.get(peer.id);

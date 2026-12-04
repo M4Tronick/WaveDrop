@@ -302,7 +302,10 @@ const PeerTiles = {
     el.title = apple
       ? `${peer.name} · dispositivo Apple via AirDrop
 Il proprietario deve accettare sul suo dispositivo. Clic destro per altre opzioni`
-      : peer.contact
+      : peer.mine
+        ? `${peer.name}${peer.host ? ` · ${peer.host}` : ''} · un tuo PC (stesso account)
+Clic destro per altre opzioni`
+        : peer.contact
         ? `${peer.name} · verificato${peer.trusted ? ' e attendibile' : ''}
 Clic destro per altre opzioni`
         : `${peer.name} · non ancora abbinato: al primo invio ti verrà chiesto un codice
@@ -312,9 +315,11 @@ Clic destro per altre opzioni`;
       ? state.text
       : apple
         ? 'AirDrop'
-        : peer.contact
-          ? PLATFORM_LABEL[peer.platform] || 'Dispositivo'
-          : 'Nuovo dispositivo';
+        : peer.mine
+          ? 'Il tuo PC'
+          : peer.contact
+            ? PLATFORM_LABEL[peer.platform] || 'Dispositivo'
+            : 'Nuovo dispositivo';
     sub.dataset.tone = state ? state.tone : '';
     el.classList.remove(...this.STATE_CLASSES);
     if (state && state.cls) el.classList.add(state.cls);

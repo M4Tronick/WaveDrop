@@ -37,6 +37,7 @@ const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const P = require('../shared/protocol');
 const { sanitizeRelPath, collectFiles, uniquePath, isInside, MAX_FILES } = require('./files');
+const { vouch, adopt, learnAccount } = require('./account-trust');
 
 const ASK_TIMEOUT_MS = 90_000;
 const PAIR_TTL_MS = 3 * 60_000;
@@ -276,6 +277,7 @@ class TransferService extends EventEmitter {
    * @param {(contact: object) => boolean} o.autoAccept
    * @param {(entry: object) => string} o.defaultSaveDir
    * @param {(record: object) => void} [o.onFinished]
+   * @param {() => {ac: string, ce: string}|null} [o.accountCert] this PC's account certificate
    */
   constructor(o) {
     super();
@@ -289,6 +291,7 @@ class TransferService extends EventEmitter {
     this.autoAccept = o.autoAccept;
     this.defaultSaveDir = o.defaultSaveDir;
     this.onFinished = o.onFinished || (() => {});
+    this.accountCert = o.accountCert || (() => null);
     this.parallel = o.parallel || (() => 'auto'); // low | auto | max
     this.autoResume = o.autoResume || (() => true); // retry broken sends by themselves
     this.findPeer = o.findPeer || (() => null); // where a device is now (it may have moved)
@@ -364,6 +367,7 @@ class TransferService extends EventEmitter {
       } else if (ACTIVE.has(e.status)) this.cancelIncoming(e.id);
     }
     this._saveGroups(true);
+    for (const p of this.pairings.values()) clearTimeout(p.timer); // codes on screen go with the app
     this.mobile?.stop();
     this.server?.close();
     agent.destroy();
@@ -564,7 +568,17 @@ class TransferService extends EventEmitter {
 
   async _ask(req, res) {
     const body = await readJson(req, MAX_ASK_BYTES);
-    const contact = typeof body.id === 'string' ? this.contacts.get(body.id) : null;
+    let contact = typeof body.id === 'string' ? this.contacts.get(body.id) : null;
+    if (!contact && this.visibility() !== 'off') {
+      // Another PC of an account we know (it shows its certificate): it
+      // becomes a contact like its sibling. The sealed request below proves
+      // it holds the key the certificate names.
+      const sibling = vouch(this.contacts, body);
+      if (sibling) {
+        contact = adopt(this.contacts, body, sibling);
+        this.emit('contacts');
+      }
+    }
     if (!contact) return reply(res, 401, { reason: 'unpaired' });
     if (this.visibility() === 'off') return reply(res, 403, { accepted: false, reason: 'off' });
 
@@ -576,6 +590,7 @@ class TransferService extends EventEmitter {
       return reply(res, 401, { reason: 'auth' }); // not really that contact
     }
     const r = opened.request || {};
+    if (learnAccount(this.contacts, contact, r.acct)) this.emit('contacts');
     const files = Array.isArray(r.files) ? r.files : [];
     const text = typeof r.text === 'string' && r.text.trim() ? r.text.slice(0, MAX_TEXT) : null;
     if (!files.length && !text) return reply(res, 400, { error: 'bad request' });
@@ -696,6 +711,8 @@ class TransferService extends EventEmitter {
       if (groupKey) this._joinGroup(groupKey, entry);
       if (resumed) this._forgetResume(`${contact.id}|${rid}`);
       const answer = { accepted: true, session: entry.id, token: entry.token, skip: 1, window: WINDOW };
+      const acct = this.accountCert();
+      if (acct) answer.acct = acct; // which account this PC is in, for the sender
       if (resumed) {
         answer.resume = {
           done: list.flatMap((f, i) => (f.done ? [i] : [])),
@@ -1571,6 +1588,7 @@ class TransferService extends EventEmitter {
     this._out(t, true);
     const contact = this.contacts.get(peer.id);
     const me = this.profile();
+    const acct = this.accountCert();
     const { e, k1, msg } = P.askSeal({
       sk: this.identity.sk,
       pk: this.identity.pk,
@@ -1585,9 +1603,13 @@ class TransferService extends EventEmitter {
         rid: `${t.rid}:${p}`,
         ...(t.parts.length > 1 ? { group: t.rid, part: p, parts: t.parts.length } : {}),
         ...(t.resuming ? { resume: 1 } : {}),
+        ...(acct ? { acct } : {}),
       },
     });
-    const res = await call(peer, 'POST', '/Ask', { json: { id: this.identity.id, ...msg }, signal: t.abort.signal });
+    // With an account, the certificate goes outside too: a receiver that
+    // knows another PC of the account accepts this one without a code.
+    const outer = acct ? { pk: P.b64(this.identity.pk), ac: acct.ac, ce: acct.ce } : {};
+    const res = await call(peer, 'POST', '/Ask', { json: { id: this.identity.id, ...outer, ...msg }, signal: t.abort.signal });
     // Too long a list for the receiver (older versions take 10,000 files and 2 MB).
     if (res.status === 413 || (res.status === 400 && files.length > 10000)) throw codeError('TOO_MANY_FILES');
     if (res.status === 507) throw codeError('NO_SPACE');
@@ -1612,6 +1634,7 @@ class TransferService extends EventEmitter {
     } catch {
       throw codeError('AUTH'); // answer not from the paired device
     }
+    if (learnAccount(this.contacts, contact, opened.answer.acct)) this.emit('contacts');
     if (!opened.answer.accepted) {
       t.status = 'declined';
       t.reason = 'declined';

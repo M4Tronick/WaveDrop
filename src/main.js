@@ -28,6 +28,8 @@ const { Settings } = require('./core/settings');
 const { loadIdentity, resetIdentity, Contacts, History, listStore } = require('./core/store');
 const { Discovery } = require('./core/discovery');
 const { TransferService, ACTIVE, call, describe } = require('./core/transfer');
+const { Account } = require('./core/account');
+const { loadClient } = require('./core/google');
 const { MobileHub, lanAddress } = require('./core/mobile');
 const { Ble, beaconHex } = require('./core/ble');
 const { AirDropBridge } = require('./core/airdrop');
@@ -68,6 +70,7 @@ let mobile;
 let ble;
 let airdrop = null; // Linux only: the bridge to Apple's AirDrop (core/airdrop.js)
 let updater = null; // new versions from the GitHub releases (core/updater.js)
+let account = null; // the Google account shared by the user's PCs (core/account.js)
 let tray;
 let overlay;
 let toast;
@@ -124,6 +127,18 @@ async function init() {
   identity = loadIdentity(userData, keyProtection);
   contacts = new Contacts(userData, identity);
   history = new History(userData);
+  account = new Account({
+    file: path.join(userData, 'account.json'),
+    // The Google OAuth client: next to the app once installed, in the project
+    // folder when run from the sources (see google.js).
+    client: loadClient({ dirs: [process.resourcesPath, app.getAppPath()].filter(Boolean) }),
+    openUrl: (url) => shell.openExternal(url),
+    identity,
+    contacts,
+    device: () => ({ name: settings.get('name'), platform: process.platform }),
+    local: { read: accountRead, apply: accountApply },
+    ...keyProtection,
+  });
 
   discovery = new Discovery(
     () => ({
@@ -135,6 +150,7 @@ async function init() {
       visibility: settings.get('visibility'),
       avatar: settings.get('avatar'),
       color: settings.get('color'),
+      acct: account.cert(),
     }),
     contacts,
   );
@@ -156,7 +172,9 @@ async function init() {
     hello: () => discovery.hello(),
     avatarFile: () => (settings.get('avatar') ? avatarFile() : null),
     thumbnail: makeThumbnail,
-    autoAccept: (contact) => settings.get('autoAcceptTrusted') && !!contact.trusted,
+    // The PCs of your account always; the others when trusted (and allowed).
+    autoAccept: (contact) => !!contact.mine || (settings.get('autoAcceptTrusted') && !!contact.trusted),
+    accountCert: () => account.cert(),
     defaultSaveDir: (entry) => saveDirFor(entry, settings.get('saveDir')),
     onFinished: (record) => {
       if (record.summary.pairOnly) return;
@@ -175,6 +193,7 @@ async function init() {
   await transfers.start(PORT);
 
   discovery.on('change', refreshPeers);
+  discovery.on('contacts', contactsChanged);
   discovery.on('error', (err) => console.error('[discovery]', err.message));
   discovery.start();
   mobile.on('change', refreshPeers);
@@ -226,6 +245,12 @@ async function init() {
 
   startUpdater();
 
+  account.on('change', () => broadcast('account', account.view()));
+  account.on('identity', () => discovery.announce());
+  account.on('contacts', contactsChanged);
+  account.on('removed', notifyAccountRemoved);
+  account.start();
+
   createOverlay();
   createToast();
   createIsland();
@@ -238,6 +263,7 @@ async function init() {
 
 app.on('before-quit', () => {
   updater?.stop();
+  account?.stop();
   transfers?.stop();
   discovery?.stop();
   ble?.stop();
@@ -397,6 +423,8 @@ function peerViews() {
       transport: p.transport || 'lan',
       contact: !!c,
       trusted: !!(c && c.trusted),
+      mine: !!(c && c.mine), // another PC of this account
+      host: (c && c.host) || '',
       color: Number.isInteger(p.color) ? p.color : (c && c.color) || 0,
       avatarUrl: (p.avatar && avatarCache.get(p.avatar)) || (c && c.avatarData) || null,
       rssi: near && Date.now() - near.at < 15000 ? near.rssi : null,
@@ -439,6 +467,7 @@ function refreshPeers() {
 function contactsChanged() {
   broadcast('contacts', contactViews());
   refreshPeers();
+  account?.soon();
 }
 
 function contactViews() {
@@ -449,6 +478,8 @@ function contactViews() {
     platform: c.platform,
     kind: c.kind,
     trusted: !!c.trusted,
+    mine: !!c.mine,
+    host: c.host || '',
     color: c.color || 0,
     avatarUrl: c.avatarData || null,
     pairedAt: c.pairedAt,
@@ -1024,6 +1055,82 @@ function applySettings(patch) {
   if (stored.hotkey && stored.hotkey !== before.hotkey) registerHotkey(stored.hotkey);
   broadcast('settings', publicSettings());
   refreshTrayMenu();
+  account?.soon();
+}
+
+// ───────────── account ─────────────
+
+// What is the same on all the PCs of the account (besides the contacts). The
+// save folder, starting at login, Bluetooth and the hotkey belong to each PC.
+const SYNCED_SETTINGS = [
+  'visibility',
+  'askWhere',
+  'senderFolders',
+  'afterReceive',
+  'autoAcceptTrusted',
+  'sound',
+  'island',
+  'autoUpdate',
+  'parallel',
+  'autoResume',
+  'toastCorner',
+  'toastProgress',
+  'theme',
+];
+
+function avatarValue() {
+  const hash = settings.get('avatar');
+  if (!hash) return '';
+  try {
+    return { h: hash, d: fs.readFileSync(avatarFile()).toString('base64') };
+  } catch {
+    return '';
+  }
+}
+
+function accountRead() {
+  const out = { 'p.name': settings.get('name'), 'p.color': settings.get('color'), 'p.avatar': avatarValue() };
+  for (const k of SYNCED_SETTINGS) out[`s.${k}`] = settings.get(k);
+  return out;
+}
+
+function accountApply(changes) {
+  const patch = {};
+  for (const [k, v] of Object.entries(changes)) {
+    if (k === 'p.name') patch.name = v;
+    else if (k === 'p.color') patch.color = v;
+    else if (k.startsWith('s.') && SYNCED_SETTINGS.includes(k.slice(2))) patch[k.slice(2)] = v;
+  }
+  const clean = cleanPatch(patch);
+  if ('p.avatar' in changes) {
+    const v = changes['p.avatar'];
+    if (!v) {
+      fs.rmSync(avatarFile(), { force: true });
+      clean.avatar = '';
+    } else if (v && /^[0-9a-f]{12}$/.test(v.h) && typeof v.d === 'string' && v.d.length < 600_000) {
+      const jpeg = Buffer.from(v.d, 'base64');
+      if (jpeg[0] === 0xff && jpeg[1] === 0xd8) {
+        fs.writeFileSync(avatarFile(), jpeg);
+        clean.avatar = v.h;
+      }
+    }
+  }
+  if (Object.keys(clean).length) applySettings(clean);
+}
+
+function notifyAccountRemoved(reason) {
+  broadcast('account', account.view());
+  if (!Notification.isSupported()) return;
+  const n = new Notification({
+    title: 'WaveDrop è uscito dall\'account',
+    body:
+      reason === 'REVOKED'
+        ? "L'accesso a Google non vale più. Puoi accedere di nuovo da Impostazioni → Account."
+        : 'Questo PC è stato tolto dall\'account da un altro dei tuoi dispositivi.',
+    icon: path.join(ASSETS, 'icon.png'),
+  });
+  n.on('click', () => openSettings('account'));
+  n.show();
 }
 
 async function withDialog(fn) {
@@ -1118,9 +1225,12 @@ ipcMain.handle('send', (_e, peerId, paths) => {
   return true;
 });
 
-ipcMain.handle('send-text', (_e, peerId, text) => {
+// Electron 44's clipboard is asynchronous: readText() gives a Promise.
+const readClipboard = () => Promise.resolve(clipboard.readText()).then((t) => (typeof t === 'string' ? t : ''), () => '');
+
+ipcMain.handle('send-text', async (_e, peerId, text) => {
   const peer = findPeer(peerId);
-  const value = typeof text === 'string' ? text : clipboard.readText();
+  const value = typeof text === 'string' ? text : await readClipboard();
   if (!peer || !value.trim()) return false;
   transfers.send(peer, { text: value.slice(0, 100_000) });
   return true;
@@ -1140,12 +1250,13 @@ async function pickAndSend(win, peerId, folder = false) {
 
 ipcMain.handle('pick-and-send', (e, peerId) => pickAndSend(BrowserWindow.fromWebContents(e.sender), peerId));
 
-ipcMain.handle('peer:menu', (e, peerId) => {
+ipcMain.handle('peer:menu', async (e, peerId) => {
+  const clip = (await readClipboard()).trim();
   const peer = findPeer(peerId);
   if (!peer) return;
   const win = BrowserWindow.fromWebContents(e.sender);
+  if (!win || win.isDestroyed()) return;
   const contact = contacts.get(peerId);
-  const clip = clipboard.readText().trim();
   const preview = clip.length > 32 ? `${clip.slice(0, 32)}…` : clip;
   if (peer.transport === 'airdrop') {
     // AirDrop via omdrop takes files and web links; no folders, no contacts.
@@ -1289,6 +1400,7 @@ const settingsSnapshot = () => ({
   peers: peerViews(),
   about: { version: app.getVersion(), author: AUTHOR, repo: REPO_URL, electron: process.versions.electron },
   update: updater ? updater.view() : null,
+  account: account.view(),
 });
 ipcMain.handle('update:check', () => updater?.check() ?? null);
 ipcMain.handle('update:install', () => updater?.update() ?? null);
@@ -1354,6 +1466,48 @@ ipcMain.handle('identity:reset', async (e) => {
   app.exit(0);
 });
 ipcMain.handle('open-settings', (_e, section) => openSettings(section));
+ipcMain.handle('account:sign-in', async () => {
+  try {
+    return await account.signIn();
+  } catch {
+    return false; // the reason is in the account view
+  }
+});
+ipcMain.handle('account:cancel', () => account.cancelSignIn());
+ipcMain.handle('account:sign-out', async (e) => {
+  const { response } = await withDialog(() =>
+    dialog.showMessageBox(BrowserWindow.fromWebContents(e.sender), {
+      type: 'question',
+      buttons: ['Annulla', 'Esci'],
+      defaultId: 1,
+      cancelId: 0,
+      title: "Esci dall'account",
+      message: "Uscire dall'account su questo PC?",
+      detail: 'Profilo, impostazioni e contatti restano come sono adesso, ma non si sincronizzano più. Gli altri tuoi PC non saranno più contatti attendibili di questo.',
+    }),
+  );
+  if (response !== 1) return false;
+  await account.signOut();
+  return true;
+});
+ipcMain.handle('account:sync', () => account.sync());
+ipcMain.handle('account:remove-device', async (e, id) => {
+  const d = account.view().devices.find((x) => x.id === id && !x.isThis);
+  if (!d) return false;
+  const { response } = await withDialog(() =>
+    dialog.showMessageBox(BrowserWindow.fromWebContents(e.sender), {
+      type: 'warning',
+      buttons: ['Annulla', 'Togli'],
+      defaultId: 0,
+      cancelId: 0,
+      title: "Togli dall'account",
+      message: `Togliere «${d.host || d.name}» dall'account?`,
+      detail: 'Quel PC uscirà dall\'account alla prossima sincronizzazione e smetterà di essere un contatto attendibile.',
+    }),
+  );
+  if (response !== 1) return false;
+  return account.removeDevice(id).catch(() => false);
+});
 
 // ───────────── IPC: windows ─────────────
 
